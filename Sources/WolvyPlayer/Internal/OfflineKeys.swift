@@ -10,8 +10,8 @@ struct OfflineKeyError: Error {
 }
 
 /// Fetches one persistable FairPlay key for a download or a renewal: a key session of its own, a
-/// persistable key request, the SPC posted to `process_videos/fairplay?token=…` with a proven
-/// app's licence signature, and the CKC turned into a key iOS can store
+/// persistable key request, the SPC posted to `process_videos/fairplay?token=…` signed by a proven
+/// app's device key, and the CKC turned into a key iOS can store
 /// (`persistableContentKey(fromKeyVendorResponse:)`).
 /// The key lives as long as the server allows the download.
 ///
@@ -22,10 +22,10 @@ final class OfflineKeyFetch: NSObject, AVContentKeySessionDelegate {
     private let certificate: Data
     private let licenceUrl: URL
     private let userAgent: String
-    private let headers: () -> [String: String]
+    private let headers: (Data) -> [String: String]
     private var continuation: CheckedContinuation<Data, Error>?
 
-    private init(certificate: Data, licenceUrl: URL, userAgent: String, headers: @escaping () -> [String: String]) {
+    private init(certificate: Data, licenceUrl: URL, userAgent: String, headers: @escaping (Data) -> [String: String]) {
         self.certificate = certificate
         self.licenceUrl = licenceUrl
         self.userAgent = userAgent
@@ -37,7 +37,7 @@ final class OfflineKeyFetch: NSObject, AVContentKeySessionDelegate {
 
     /// The persistable key of `identifier` (`skd://<video>`), to write to disk.
     static func fetch(identifier: String, certificate: Data, licenceUrl: URL, userAgent: String,
-                      headers: @escaping () -> [String: String]) async throws -> Data {
+                      headers: @escaping (Data) -> [String: String]) async throws -> Data {
         let fetch = OfflineKeyFetch(certificate: certificate, licenceUrl: licenceUrl, userAgent: userAgent, headers: headers)
         defer { fetch.session.expire() }
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
@@ -82,9 +82,9 @@ final class OfflineKeyFetch: NSObject, AVContentKeySessionDelegate {
             request.httpMethod = "POST"
             request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-            headers().forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
+            headers(spc).forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
             request.httpBody = spc
-            URLSession.shared.dataTask(with: request) { [self] data, response, error in
+            WolvyNetwork.session.dataTask(with: request) { [self] data, response, error in
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 queue.async {
                     guard status == 200, let ckc = data, !ckc.isEmpty else {

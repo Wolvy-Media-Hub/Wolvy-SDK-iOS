@@ -9,7 +9,7 @@ let package = Package(
         .library(name: "WolvyPlayer", targets: ["WolvyPlayer"]),
     ],
     targets: [
-        .target(name: "WolvyPlayer", path: "Sources/WolvyPlayer"),
+        .target(name: "WolvyPlayer", path: "Sources/WolvyPlayer", resources: [.copy("PrivacyInfo.xcprivacy")]),
         .testTarget(name: "WolvyPlayerTests", dependencies: ["WolvyPlayer"], path: "Tests/WolvyPlayerTests"),
     ]
 )

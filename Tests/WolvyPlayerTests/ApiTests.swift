@@ -71,17 +71,123 @@ final class VideoAndDataTests: XCTestCase {
     func testPlaybackDataBuildsTheAddresses() throws {
         let d = try WolvyPlaybackData.fromJSON(sampleAnswer)
         let v = try WolvyVideo(videoId: "457d8021e1d871389d84", accountId: 33, viewerToken: "t")
-        XCTAssertEqual(d.playlistUrl(v).absoluteString,
+        XCTAssertEqual(try d.playlistUrl(v).absoluteString,
                        "https://25001.wolvy-cdn.net/p/AbC-123_x/1795278353/5a0d57254ab7a7f8b899a650a234fc35/33/457d8021e1d871389d84/hls/playlist.m3u8")
-        XCTAssertEqual(d.licenceUrl.absoluteString,
+        XCTAssertEqual(try d.licenceUrl.absoluteString,
                        "https://wolvy.net/api/process_videos/fairplay?token=eyJhbGciOiJIUzI1NiJ9.eyJzcmMiOiJzZGsifQ.sig%2F%2B%3D")
         XCTAssertEqual(d.certificateUrl.absoluteString, "https://wolvy.net/api/process_videos/fairplay.cer")
-        XCTAssertEqual(d.captionUrl(v, language: "en").absoluteString, "https://25001.wolvy-cdn.net/33/457d8021e1d871389d84/captions/en.vtt")
+        XCTAssertEqual(d.captionUrl(v, language: "en")?.absoluteString, "https://25001.wolvy-cdn.net/33/457d8021e1d871389d84/captions/en.vtt")
 
         var noSession = sampleAnswer
         noSession["session_id"] = ""
         XCTAssertEqual(try WolvyPlaybackData.fromJSON(noSession).playlistUrl(v).absoluteString,
                        "https://25001.wolvy-cdn.net/p/AbC-123_x/1795278353/33/457d8021e1d871389d84/hls/playlist.m3u8")
+
+        // The session id is one path segment, whatever it holds.
+        var oddSession = sampleAnswer
+        oddSession["session_id"] = "a/../b?x#y"
+        XCTAssertEqual(try WolvyPlaybackData.fromJSON(oddSession).playlistUrl(v).absoluteString,
+                       "https://25001.wolvy-cdn.net/p/AbC-123_x/1795278353/a%2F..%2Fb%3Fx%23y/33/457d8021e1d871389d84/hls/playlist.m3u8")
+    }
+
+    func testTheMediaServerMustBeOneDnsLabel() throws {
+        for bad in ["evil.example/x", "a.b", "", "25001 ", "x@y", String(repeating: "a", count: 64), "ü"] {
+            var a = sampleAnswer
+            a["server_id"] = bad
+            XCTAssertThrowsError(try WolvyPlaybackData.fromJSON(a), bad) { error in
+                if !bad.isEmpty {
+                    XCTAssertEqual((error as? WolvyError)?.code, .playbackError)
+                }
+                XCTAssertEqual((error as? WolvyError)?.reason, "bad_answer")
+            }
+        }
+        for good in ["25001", "edge-2", String(repeating: "a", count: 63)] {
+            var a = sampleAnswer
+            a["server_id"] = good
+            XCTAssertEqual(try WolvyPlaybackData.fromJSON(a).serverId, good)
+        }
+        // A kept download whose meta names a bad server does not play.
+        XCTAssertNil(WolvyPlaybackData.local(meta: Data(#"{"server_id":"a.b"}"#.utf8)))
+    }
+
+    @MainActor
+    func testNumbersThatAreNotFiniteOrDoNotFitAreRefused() throws {
+        XCTAssertNil(WolvyPlaybackData.double("nan"))
+        XCTAssertNil(WolvyPlaybackData.double("inf"))
+        XCTAssertNil(WolvyPlaybackData.double("-infinity"))
+        XCTAssertNil(WolvyPlaybackData.double(NSNumber(value: Double.nan)))
+        XCTAssertNil(WolvyPlaybackData.double(NSNumber(value: Double.infinity)))
+        XCTAssertEqual(WolvyPlaybackData.double("81.5"), 81.5)
+        XCTAssertNil(WolvyPlaybackData.int64(1e300))
+        XCTAssertNil(WolvyPlaybackData.int64(-1e19))
+        XCTAssertNil(WolvyPlaybackData.int(Double.greatestFiniteMagnitude))
+        XCTAssertEqual(WolvyPlaybackData.int64(12.9), 12)
+        XCTAssertEqual(WolvyPlaybackData.int64("812"), 812)
+        XCTAssertEqual(WolvyPlaybackData.int64(9_000_000_000_000_000_000 as Double), 9_000_000_000_000_000_000)
+
+        var a = sampleAnswer
+        a["expires_in"] = "inf"
+        a["cdn_exp"] = 1e300
+        a["duration"] = "nan"
+        a["watermark"] = ["enabled": true, "opacity": "nan"]
+        a["chapters"] = [["start": "inf", "end": 1e300, "title": "x"]]
+        a["moments"] = [["timestamp": -5, "label": "y"]]
+        let d = try WolvyPlaybackData.fromJSON(a)
+        XCTAssertEqual(d.licenceTokenTtlSeconds, 300)
+        XCTAssertNil(d.cdnExpires)
+        XCTAssertNil(d.duration)
+        XCTAssertEqual(d.watermark.opacity, 40)
+        XCTAssertEqual(d.chapters, [WolvyChapter(start: 0, end: 0, title: "x")])
+        XCTAssertEqual(d.moments, [WolvyMoment(timestamp: 0, label: "y")])
+        a["watermark"] = ["enabled": true, "opacity": 1e300]
+        XCTAssertEqual(try WolvyPlaybackData.fromJSON(a).watermark.opacity, 100)
+
+        var grant = sampleAnswer
+        grant["offline"] = ["download_id": 1e300, "report_key": "k", "seconds": 86_400]
+        XCTAssertThrowsError(try WolvyPlaybackData.fromJSON(grant))
+        grant["offline"] = ["download_id": "nan", "report_key": "k"]
+        XCTAssertThrowsError(try WolvyPlaybackData.fromJSON(grant))
+        grant["offline"] = ["download_id": 9, "report_key": "k", "seconds": 9.2e18, "expires_at": "inf",
+                            "devices": ["limit": 1e300, "used": -3]]
+        let g = try XCTUnwrap(try WolvyPlaybackData.fromJSON(grant).offline)
+        XCTAssertEqual(g.seconds, 9_200_000_000_000_000_000)
+        XCTAssertEqual(g.expiresAt, 0)
+        XCTAssertEqual(g.devicesLimit, 0)
+        XCTAssertEqual(g.devicesUsed, 0)
+        // Its end never overflows.
+        XCTAssertEqual(OfflineRules.end(from: 1_800_000_000, seconds: .max), .max)
+        XCTAssertEqual(OfflineRules.end(from: 1_800_000_000, seconds: g.seconds), 9_200_000_001_800_000_000)
+        XCTAssertEqual(OfflineRules.end(from: 1_800_000_000, seconds: 86_400), 1_800_086_400)
+        XCTAssertEqual(OfflineRules.end(from: 1_800_000_000, seconds: -5), 1_800_000_000)
+        XCTAssertTrue(OfflineRules.renewDue(licensedAt: .min, seconds: 10, now: .max))
+        XCTAssertEqual(WolvyPlayerView.format(1e300), WolvyPlayerView.format(WolvyPlaybackData.maxSeconds))
+        XCTAssertEqual(ProgressTracker().percent(duration: .infinity), 0)
+    }
+
+    func testPrintingAndDumpingShowNoToken() throws {
+        var answer = sampleAnswer
+        answer["attested"] = true
+        answer["offline"] = ["download_id": 812, "seconds": 86_400, "report_key": "eb711934de8e1e829a6557222019b07c5a53f4738aab7b607d664ed991a865ca"]
+        var data = try WolvyPlaybackData.fromJSON(answer)
+        data.signer = RequestSigner(keyId: Vector.keyId, device: Vector.device)
+        let viewerToken = token(exp: 1_800_000_000)
+        let video = try WolvyVideo(videoId: "vid_1", accountId: 33, viewerToken: viewerToken) { _ in nil }
+        let source = WolvyAppRenderVideoSource(appId: "net.wolvy.test", sdk: "wolvy-ios/1.0.0", apiBase: URL(string: "https://wolvy.net/api")!,
+                                               session: .shared, attestor: FakeWolvy().attestor(FakeAttest(), MemoryStore()))
+        let secrets = ["eyJhbGciOiJIUzI1NiJ9", "sig/+=", "AbC-123_x", "eb711934de8e", Vector.keyId, "07625750195b68379c34ab42976d2386",
+                       Vector.scalar, viewerToken, String(viewerToken.prefix(20))]
+        for value in [data as Any, video as Any, source as Any] {
+            var dumped = ""
+            dump(value, to: &dumped)
+            for text in [String(describing: value), String(reflecting: value), dumped] {
+                for secret in secrets { XCTAssertFalse(text.contains(secret), "\(secret) in \(text)") }
+            }
+        }
+        var dumped = ""
+        dump(data, to: &dumped)
+        XCTAssertTrue(dumped.contains("25001"))
+        XCTAssertTrue(dumped.contains("spike-test"))
+        XCTAssertTrue(String(reflecting: video).contains("vid_1"))
     }
 
     func testPlaybackDataDefaultsAndRefusals() throws {
@@ -278,6 +384,25 @@ struct RefusingSource: WolvyPlaybackSource {
 
 @MainActor
 final class PlayerTests: XCTestCase {
+    func testAirPlayIsOffWhileTheWatermarkIsOn() throws {
+        let player = WolvyPlayer(source: RefusingSource())
+        let watermarked = try WolvyPlaybackData.fromJSON(sampleAnswer)
+        XCTAssertTrue(watermarked.watermark.enabled)
+        player.applyExternalPlayback(watermarked)
+        XCTAssertFalse(player.avPlayer.allowsExternalPlayback)
+        XCTAssertFalse(player.avPlayer.usesExternalPlaybackWhileExternalScreenIsActive)
+        var plain = sampleAnswer
+        plain["watermark"] = ["enabled": false]
+        player.applyExternalPlayback(try WolvyPlaybackData.fromJSON(plain))
+        XCTAssertTrue(player.avPlayer.allowsExternalPlayback)
+        XCTAssertFalse(player.avPlayer.usesExternalPlaybackWhileExternalScreenIsActive)
+    }
+
+    func testThePlayerAndDownloadsReflectNothing() {
+        XCTAssertTrue(Mirror(reflecting: WolvyPlayer(source: RefusingSource())).children.isEmpty)
+        XCTAssertTrue(Mirror(reflecting: WolvyDownloads.shared).children.isEmpty)
+    }
+
     func testARefusalIsReportedAndThenThrownByEveryControl() async throws {
         let player = WolvyPlayer(source: RefusingSource())
         let recorder = Recorder()

@@ -16,14 +16,20 @@ import UIKit
 ///
 /// Wolvy decides who may download, never the app: the account turns offline on (Multi-DRM
 /// plans), the viewer token carries `allow_download`, only a proven app downloads (app
-/// protection), and each viewer has a device limit. One quality is downloaded: the tallest at or
+/// protection: its Secure Enclave key signs every download request and names the device), and
+/// each viewer has a device limit. One quality is downloaded: the tallest at or
 /// under `maxHeight` (720 by default), with its audio and captions. The licence is fetched first,
 /// so a refusal costs no bandwidth.
 ///
 /// The licence counts from the download (or the last renewal), played or not. While the phone is
-/// online, the SDK renews it by itself, with a token that allows downloads: the one the video is played with, the one
-/// kept with the download while it lasts, or ``tokenProvider``'s. Revocations reach the phone the
-/// next time it is online, and the files are deleted.
+/// online, the SDK renews it by itself, with a token that allows downloads and is for the
+/// download's viewer: the one the video is played with, the one kept with the download while it
+/// lasts, or ``tokenProvider``'s. Revocations reach the phone the next time it is online, and the
+/// files are deleted.
+///
+/// A downloaded copy plays only for the viewer it was downloaded for (the `vid` of the token
+/// ``WolvyPlayer/load(_:autoplay:preferDownload:)`` gets); another viewer's token streams. Call
+/// ``removeAll()`` when a viewer signs out, so nothing of theirs stays on the phone.
 ///
 /// Downloads go on in the background (a background `URLSession`). To hear when they finish while
 /// your app is not running, pass the system's call on from your app delegate:
@@ -43,7 +49,8 @@ public final class WolvyDownloads: NSObject {
     public static let shared = WolvyDownloads()
 
     nonisolated static let sessionIdentifier = "net.wolvy.player.downloads"
-    private static let deviceKey = "net.wolvy.player.offline.device"
+    /// The random install id of earlier builds, replaced by the device key's id: removed at start.
+    private static let oldInstallIdKey = "net.wolvy.player.offline.device"
     private static let maintenanceGap: TimeInterval = 60
     private static let maxKeptPlays = 500
     /// Server codes that mean the download is gone for good.
@@ -66,15 +73,20 @@ public final class WolvyDownloads: NSObject {
     }
 
     /// Asked for a viewer token that allows downloads (`allow_download`) when a renewal needs one
-    /// and the token kept with the download has expired. Sign it on your server.
+    /// and the token kept with the download has expired. Sign it on your server. A provider given
+    /// with a download's video (`WolvyVideo.tokenProvider`) comes first for that video. A token for
+    /// another viewer than the download's is not used. ``clearTokenProviders()`` removes them all.
     public var tokenProvider: WolvyViewerTokenProvider?
 
-    private var source = WolvyAppRenderVideoSource()
-    private let store: OfflineStore
+    var source = WolvyAppRenderVideoSource()
+    let store: OfflineStore
     private var downloadSession: AVAssetDownloadURLSession!
     private var tasks: [String: AVAssetDownloadTask] = [:]
-    private var preparing: [String: WolvyDownload] = [:]
-    private var providers: [String: WolvyViewerTokenProvider] = [:]
+    private var preparing = Preparations()
+    /// The providers given with each download's video (the video's own comes before ``tokenProvider``).
+    private(set) var providers: [String: WolvyViewerTokenProvider] = [:]
+    /// Counts ``clearTokenProviders()``: a request that began before a clear calls no provider after it.
+    private var providerGeneration = 0
     private var progress: [String: Double] = [:]
     /// Bytes received so far by each running download (saved to the record when it completes).
     private var liveBytes: [String: Int64] = [:]
@@ -87,19 +99,12 @@ public final class WolvyDownloads: NSObject {
     private var lastMaintenance = -TimeInterval.infinity
     private var backgroundCompletion: (() -> Void)?
     private let userAgent: String
-    /// This install's id (`X-Wolvy-Device`): the device the viewer's downloads are counted on.
-    let deviceId: String
 
     private override init() {
         store = OfflineStore(dir: Self.dir)
-        let defaults = UserDefaults.standard
-        if let id = defaults.string(forKey: Self.deviceKey), id.count == 32 {
-            deviceId = id
-        } else {
-            let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-            defaults.set(id, forKey: Self.deviceKey)
-            deviceId = id
-        }
+        // The device the viewer's downloads count on is the device key's (`X-Wolvy-Device`,
+        // derived from the key that signs each request); the old random id is not used any more.
+        UserDefaults.standard.removeObject(forKey: Self.oldInstallIdKey)
         userAgent = "wolvy-ios/\(WolvyPlayer.sdkVersion) (iOS \(UIDevice.current.systemVersion); \(Bundle.main.bundleIdentifier ?? "app"))"
         super.init()
         let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
@@ -128,8 +133,10 @@ public final class WolvyDownloads: NSObject {
     public nonisolated static let defaultMaxHeight = 720
 
     /// Downloads `video`: the tallest quality at or under `maxHeight`, its audio and captions.
-    /// Calling it again continues a stopped download, starts a failed one over, or renews a due
-    /// licence. Progress and refusals come as events.
+    /// Calling it again for the same viewer continues a stopped download, starts a failed one over,
+    /// or renews a due licence. A download of the video for another viewer (the `vid` of the token)
+    /// or account is deleted first and reported to Wolvy, then the video is downloaded anew.
+    /// Progress and refusals come as events.
     ///
     /// - Parameter video: its viewer token must allow downloads (`allow_download`). Its
     ///   `tokenProvider`, if any, is kept for this download's renewals.
@@ -144,23 +151,29 @@ public final class WolvyDownloads: NSObject {
                          reason: "download_not_supported")
         #else
         let id = video.videoId
-        if let provider = video.tokenProvider { providers[id] = provider }
+        keepProvider(video)
         guard preparing[id] == nil else { return }
         if let r = store.get(id) {
-            if r.isActive && r.accountId == video.accountId {
+            if Self.continues(r, with: video) {
                 continueDownload(r, video)
                 return
             }
-            // Revoked, or another account's: clear it before a new one.
-            deleteFiles(r)
-            store.drop(r)
+            // Revoked, or another account's or viewer's: it goes before a new one. Wolvy finds a
+            // download only with its own viewer's token, so this one could neither continue nor renew it.
+            discard(r)
         }
         let queued = WolvyDownload(videoId: id, accountId: video.accountId, title: nil, state: .queued, percent: 0,
                                    bytes: 0, height: nil, expiresAt: nil, error: nil)
-        preparing[id] = queued
+        let mark = preparing.begin(queued)
         emitState(queued)
-        Task { await prepare(video, maxHeight: maxHeight) }
+        Task { await prepare(video, maxHeight: maxHeight, mark: mark) }
         #endif
+    }
+
+    /// Whether ``download(_:maxHeight:)`` of `video` continues `r`: it is active, of the same account,
+    /// and `video`'s token is for its viewer. Anything else is replaced.
+    nonisolated static func continues(_ r: OfflineRecord, with video: WolvyVideo) -> Bool {
+        r.isActive && r.accountId == video.accountId && sameViewer(r, video)
     }
 
     /// Pauses a download in progress.
@@ -182,38 +195,64 @@ public final class WolvyDownloads: NSObject {
         }
     }
 
+    /// Keeps the provider given with a download's video, for its renewals.
+    func keepProvider(_ video: WolvyVideo) {
+        if let provider = video.tokenProvider { providers[video.videoId] = provider }
+    }
+
     /// Deletes the download: the files, the key, and tells Wolvy (now or when next online), which
-    /// frees the viewer's device.
+    /// frees the viewer's device. The provider given with its video goes too.
     public func remove(_ videoId: String) {
-        if preparing.removeValue(forKey: videoId) != nil {
-            // prepare() sees it gone and undoes what it made.
+        providers[videoId] = nil
+        if preparing.cancel(videoId) != nil {
+            // prepare() sees it lost its mark and undoes what it made.
             emitRemoved(videoId)
             return
         }
         guard let r = store.get(videoId) else { return }
-        tasks.removeValue(forKey: videoId)?.cancel()
-        progress[videoId] = nil
-        liveBytes[videoId] = nil
-        lastEmitted[videoId] = nil
+        discard(r)
+        emitRemoved(videoId)
+    }
+
+    /// Takes `r` off the phone: its task, media, key and captions. An active one becomes a deletion
+    /// to report (now, or when next online), which frees its viewer's device on Wolvy.
+    private func discard(_ r: OfflineRecord) {
+        tasks.removeValue(forKey: r.videoId)?.cancel()
+        progress[r.videoId] = nil
+        liveBytes[r.videoId] = nil
+        lastEmitted[r.videoId] = nil
         deleteFiles(r)
         if r.isActive {
-            store.markDeleted(videoId)
+            store.markDeleted(r.videoId)
+            maintain(force: true)
         } else {
             store.drop(r)
         }
-        emitRemoved(videoId)
-        maintain(force: true)
     }
 
-    /// Deletes every download.
+    /// Deletes every download, and the providers given with their videos (``tokenProvider``
+    /// stays). Call it when the viewer signs out: a downloaded copy plays only for the viewer it
+    /// was downloaded for, but its files would stay on the phone.
     public func removeAll() {
-        for id in Array(preparing.keys) { remove(id) }
+        for id in preparing.videoIds { remove(id) }
         for r in store.downloads() { remove(r.videoId) }
+        providers.removeAll()
+    }
+
+    /// Removes every token provider: the ones given with downloads' videos and ``tokenProvider``.
+    /// Call it when the code that registered the providers goes away (a JavaScript reload in
+    /// React Native, a Flutter engine that detaches), so the SDK never calls into it; register
+    /// new ones afterwards. Downloads stay; renewals use the token kept with each download until
+    /// a provider is set again. A request already under way calls no provider after this either.
+    public func clearTokenProviders() {
+        providers.removeAll()
+        tokenProvider = nil
+        providerGeneration &+= 1
     }
 
     /// Every download on the phone, those being prepared first.
     public func list() -> [WolvyDownload] {
-        Array(preparing.values) + store.downloads().filter { preparing[$0.videoId] == nil }.map(snapshot)
+        preparing.downloads + store.downloads().filter { preparing[$0.videoId] == nil }.map(snapshot)
     }
 
     /// One download, or nil.
@@ -253,33 +292,59 @@ public final class WolvyDownloads: NSObject {
         let grant: WolvyPlaybackData.OfflineGrant
     }
 
-    /// `app_render_video` with a purpose, refreshing the viewer token as streaming does. A
-    /// refreshed token must still allow downloads: a renewal with one that doesn't would make
-    /// Wolvy revoke the download.
-    private func ask(_ video: WolvyVideo, _ ask: WolvyAppRenderVideoSource.OfflineAsk) async throws -> Asked {
-        let base = video.tokenProvider ?? providers[video.videoId] ?? tokenProvider
-        let provider: WolvyViewerTokenProvider? = base.map { p -> WolvyViewerTokenProvider in
-            { @Sendable v in
-                guard let t = try await p(v), TokenClaims.allowsDownload(t) else { return nil }
-                return t
-            }
-        }
-        let v = try WolvyVideo(videoId: video.videoId, accountId: video.accountId, viewerToken: video.viewerToken, tokenProvider: provider)
+    /// `app_render_video` with a purpose, refreshing the viewer token as streaming does. For an
+    /// existing download, `viewerId` is its viewer: Wolvy finds the download only with that viewer's
+    /// token (another's gets "not found"), so no other is sent.
+    private func ask(_ video: WolvyVideo, _ ask: WolvyAppRenderVideoSource.OfflineAsk, viewerId: String? = nil) async throws -> Asked {
+        if let viewerId, !Self.tokenFits(video.viewerToken, viewerId: viewerId) { throw Self.viewerTokenNeeded }
+        let v = try WolvyVideo(videoId: video.videoId, accountId: video.accountId, viewerToken: video.viewerToken,
+                               tokenProvider: downloadProvider(for: video, viewerId: viewerId))
         let fetcher = PlaybackFetcher(source: OfflineAskSource(base: source, ask: ask))
         let (used, data) = try await fetcher.fetch(v, sessionId: nil, now: Self.now())
+        // The token that worked is kept with the download: only its viewer's.
+        if let viewerId, !Self.tokenFits(used.viewerToken, viewerId: viewerId) { throw Self.viewerTokenNeeded }
         guard let grant = data.offline else {
             throw WolvyError(.failed, "Wolvy's answer has no download.", reason: "bad_answer")
         }
         return Asked(video: used, data: data, grant: grant)
     }
 
-    private func prepare(_ video: WolvyVideo, maxHeight: Int) async {
+    private static let viewerTokenNeeded = WolvyError(.playbackError, "A viewer token that allows downloads is needed.",
+                                                      reason: "viewer_token_required")
+
+    /// The provider a download's request refreshes its token with: the video's own, the one given
+    /// with the download, or ``tokenProvider``. A token it gives is used only if it allows downloads
+    /// (a renewal with one that doesn't would make Wolvy revoke the download) and, for an existing
+    /// download, is its viewer's (`viewerId`). After ``clearTokenProviders()`` it calls nothing.
+    func downloadProvider(for video: WolvyVideo, viewerId: String?) -> WolvyViewerTokenProvider? {
+        guard let p = video.tokenProvider ?? providers[video.videoId] ?? tokenProvider else { return nil }
+        let generation = providerGeneration
+        return { @MainActor v in
+            // Checked and called on the main thread with nothing in between: a clear comes before or after.
+            guard self.providerGeneration == generation else { return nil }
+            guard let t = try await p(v), Self.tokenFits(t, viewerId: viewerId) else { return nil }
+            return t
+        }
+    }
+
+    /// Whether `token` may be sent for a download: it allows downloads and, when `viewerId` is
+    /// given (an existing download), it is that viewer's (`vid`).
+    nonisolated static func tokenFits(_ token: String, viewerId: String?) -> Bool {
+        guard TokenClaims.allowsDownload(token) else { return false }
+        guard let viewerId else { return true }
+        return TokenClaims.viewerId(token) == viewerId
+    }
+
+    /// `mark` is this prepare's: it may write the video's key and captions, keep its record and
+    /// start its task only while it still holds the video's entry (a remove and a new download of
+    /// the same video meanwhile give the entry to another prepare).
+    private func prepare(_ video: WolvyVideo, maxHeight: Int, mark: UUID) async {
         let id = video.videoId
         var granted: Asked?
         do {
-            let asked = try await ask(video, .init(purpose: "download", deviceId: deviceId, height: nil, downloadId: nil))
+            let asked = try await ask(video, .init(purpose: "download", height: nil, downloadId: nil))
             granted = asked
-            let playlist = asked.data.playlistUrl(asked.video)
+            let playlist = try asked.data.playlistUrl(asked.video)
             let master = try await text(playlist)
             guard let variant = OfflineRules.pick(OfflineRules.variants(master), cap: maxHeight) else {
                 throw WolvyError(.playbackError, "This video has no quality that can be downloaded at this size.", reason: "download_not_supported")
@@ -288,40 +353,45 @@ public final class WolvyDownloads: NSObject {
 
             // The licence first: a refusal costs no bandwidth.
             let key = try await fetchKey(identifier: identifier, data: asked.data)
-            try write(key, to: Self.keyFile(id))
+            let captions = await fetchCaptions(asked.video, asked.data)
 
-            let captions = await saveCaptions(asked.video, asked.data)
+            // Nothing waits from here to the task's start, so no other call comes in between. The key's
+            // and captions' places are the video's: only the prepare that holds the video writes them.
+            guard preparing.owns(id, mark) else {
+                // remove() was called while it was being prepared (and maybe a new download of the
+                // video began): leave the video's files alone, and tell Wolvy the row it opened is gone.
+                store.put(failedRow(video, asked))
+                maintain(force: true)
+                return
+            }
+            try write(key, to: Self.keyFile(id))
+            let saved = writeCaptions(id, captions)
             let t = Self.now()
             let record = OfflineRecord(
                 videoId: id, accountId: video.accountId, viewerToken: asked.video.viewerToken,
                 downloadId: asked.grant.downloadId, reportKey: asked.grant.reportKey,
-                seconds: asked.grant.seconds, licensedAt: t, expiresAt: t + asked.grant.seconds,
+                seconds: asked.grant.seconds, licensedAt: t, expiresAt: OfflineRules.end(from: t, seconds: asked.grant.seconds),
                 tier: OfflineRules.tier(variant.height), height: variant.height, bandwidth: variant.bandwidth,
                 title: asked.data.title, keyIdentifier: identifier, serverId: asked.data.serverId,
                 location: nil, done: false, bytes: 0, paused: false, failure: nil,
                 meta: asked.data.meta ?? Data("{}".utf8), status: OfflineRecord.active, reason: nil,
-                plays: [], captionLanguages: captions, createdAt: t
+                plays: [], captionLanguages: saved, createdAt: t
             )
             store.put(record)
-            guard preparing.removeValue(forKey: id) != nil else {
-                // remove() was called while it was being prepared: undo it, and tell Wolvy.
-                deleteFiles(record)
-                store.markDeleted(id)
-                maintain(force: true)
-                return
-            }
+            _ = preparing.end(id, mark)
             startTask(record, playlist: playlist)
         } catch {
             let failure = toError(error)
             NSLog("[WolvyPlayer] download %@: %@", id, failure.description)
-            try? FileManager.default.removeItem(at: Self.keyFile(id))
-            try? FileManager.default.removeItem(at: Self.captionDir(id))
             // Wolvy holds a slot for the row it opened: tell it the download is gone.
             if let a = granted {
                 store.put(failedRow(video, a))
                 maintain(force: true)
             }
-            guard let was = preparing.removeValue(forKey: id) else { return }
+            // Only the prepare that holds the video clears its places and says it failed.
+            guard let was = preparing.end(id, mark) else { return }
+            try? FileManager.default.removeItem(at: Self.keyFile(id))
+            try? FileManager.default.removeItem(at: Self.captionDir(id))
             let failed = WolvyDownload(videoId: was.videoId, accountId: was.accountId, title: was.title, state: .failed,
                                        percent: 0, bytes: 0, height: nil, expiresAt: nil, error: failure)
             emitFailed(failed, failure)
@@ -352,8 +422,8 @@ public final class WolvyDownloads: NSObject {
             throw WolvyError(.networkError, "The FairPlay certificate could not be loaded.", reason: "network")
         }
         do {
-            return try await OfflineKeyFetch.fetch(identifier: identifier, certificate: certificate, licenceUrl: data.licenceUrl,
-                                                   userAgent: userAgent, headers: { data.licenceHeaders() })
+            return try await OfflineKeyFetch.fetch(identifier: identifier, certificate: certificate, licenceUrl: try data.licenceUrl,
+                                                   userAgent: userAgent, headers: { spc in data.licenceHeaders(body: spc) })
         } catch let e as OfflineKeyError {
             if e.network { throw WolvyError(.networkError, "The licence could not be fetched.", reason: "network", detail: e.detail) }
             throw WolvyError(.playbackError, "The licence was refused.", reason: "licence_refused",
@@ -361,16 +431,27 @@ public final class WolvyDownloads: NSObject {
         }
     }
 
-    private func saveCaptions(_ video: WolvyVideo, _ data: WolvyPlaybackData) async -> [String] {
-        var saved: [String] = []
+    /// The captions' files, fetched; ``writeCaptions(_:_:)`` keeps them once the download is the video's.
+    private func fetchCaptions(_ video: WolvyVideo, _ data: WolvyPlaybackData) async -> [(language: String, body: Data)] {
+        var fetched: [(language: String, body: Data)] = []
         for track in data.captions {
-            var request = URLRequest(url: data.captionUrl(video, language: track.language), timeoutInterval: 20)
+            guard let url = data.captionUrl(video, language: track.language) else { continue }
+            var request = URLRequest(url: url, timeoutInterval: 20)
             request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-            guard let (body, response) = try? await URLSession.shared.data(for: request),
+            guard let (body, response) = try? await WolvyNetwork.session.data(for: request),
                   let status = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(status) else { continue }
-            let file = Self.captionFile(video.videoId, language: track.language)
+            fetched.append((track.language, body))
+        }
+        return fetched
+    }
+
+    /// Writes the fetched captions next to the media; returns the languages kept.
+    private func writeCaptions(_ videoId: String, _ captions: [(language: String, body: Data)]) -> [String] {
+        var saved: [String] = []
+        for (language, body) in captions {
+            let file = Self.captionFile(videoId, language: language)
             try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if (try? write(body, to: file)) != nil { saved.append(track.language) }
+            if (try? write(body, to: file)) != nil { saved.append(language) }
         }
         return saved
     }
@@ -386,12 +467,15 @@ public final class WolvyDownloads: NSObject {
             return
         }
         task.taskDescription = record.videoId
-        tasks[record.videoId] = task
-        progress[record.videoId] = 0
-        liveBytes[record.videoId] = 0
-        lastEmitted[record.videoId] = nil
-        if record.paused { task.suspend() } else { task.resume() }
-        emitState(snapshot(record))
+        // The record names its task, so the task's events find it even before the background
+        // session's tasks are adopted at the next launch.
+        let tracked = store.update(record) { $0.taskId = task.taskIdentifier } ?? record
+        tasks[tracked.videoId] = task
+        progress[tracked.videoId] = 0
+        liveBytes[tracked.videoId] = 0
+        lastEmitted[tracked.videoId] = nil
+        if tracked.paused { task.suspend() } else { task.resume() }
+        emitState(snapshot(tracked))
         startProgressTimer()
     }
 
@@ -431,40 +515,52 @@ public final class WolvyDownloads: NSObject {
             }
         } else if let task = tasks[r.videoId] {
             if r.paused { resume(r.videoId) } else { task.resume(); emitState(snapshot(r)) }
-        } else {
-            let updated = store.update(r) { $0.paused = false; $0.failure = nil } ?? r
+        } else if let updated = store.update(r, { $0.paused = false; $0.failure = nil }) {
             restart(updated, hint: video.viewerToken)
         }
     }
 
     /// A failed or lost download starts over: the CDN token is in the playlist's path, so a fresh
-    /// one (`download` with the row, no new licence) and a new task from the start.
+    /// one (`download` with the row: the licence keeps its end) and a new task from the start. A
+    /// key that went missing is fetched again first, so the copy plays when it is done.
     private func restart(_ r: OfflineRecord, hint: String?) {
-        Task {
-            guard let token = await pickToken(r, hint: hint) else {
-                let e = WolvyError(.playbackError, "A viewer token that allows downloads is needed.", reason: "viewer_token_required")
-                if let failed = store.update(r, { $0.failure = "viewer_token_required" }) { emitFailed(snapshot(failed), e) }
-                return
-            }
-            do {
-                let video = try WolvyVideo(videoId: r.videoId, accountId: r.accountId, viewerToken: token)
-                let a = try await ask(video, .init(purpose: "download", deviceId: deviceId, height: nil, downloadId: r.downloadId))
-                guard let current = store.get(r.videoId), current.downloadId == r.downloadId, current.isActive else { return }
-                if let old = current.location { try? FileManager.default.removeItem(at: Self.mediaUrl(old)) }
-                guard let updated = store.update(current, {
-                    $0.viewerToken = a.video.viewerToken
-                    $0.location = nil
-                    $0.bytes = 0
-                    $0.failure = nil
-                }) else { return }
-                startTask(updated, playlist: a.data.playlistUrl(a.video))
-            } catch {
-                let e = toError(error)
-                if let reason = e.reason, Self.gone.contains(reason) {
-                    revokeLocal(r, e)
-                } else if let failed = store.update(r, { $0.failure = e.reason ?? "network" }) {
-                    emitFailed(snapshot(failed), e)
+        Task { await restartNow(r, hint: hint) }
+    }
+
+    func restartNow(_ r: OfflineRecord, hint: String?) async {
+        guard let token = await pickToken(r, hint: hint) else {
+            if let failed = store.update(r, { $0.failure = "viewer_token_required" }) { emitFailed(snapshot(failed), Self.viewerTokenNeeded) }
+            return
+        }
+        do {
+            let video = try WolvyVideo(videoId: r.videoId, accountId: r.accountId, viewerToken: token)
+            let a = try await ask(video, .init(purpose: "download", height: nil, downloadId: r.downloadId), viewerId: Self.viewerId(of: r))
+            // The licence first, as for a new download: a refusal costs no bandwidth.
+            let key: Data? = FileManager.default.fileExists(atPath: Self.keyFile(r.videoId).path)
+                ? nil : try await fetchKey(identifier: r.keyIdentifier, data: a.data)
+            guard let current = store.get(r.videoId), current.downloadId == r.downloadId, current.isActive else { return }
+            if let key { try write(key, to: Self.keyFile(current.videoId)) }
+            if let old = current.location { try? FileManager.default.removeItem(at: Self.mediaUrl(old)) }
+            let t = Self.now()
+            guard let updated = store.update(current, {
+                $0.viewerToken = a.video.viewerToken
+                $0.location = nil
+                $0.bytes = 0
+                $0.failure = nil
+                if key != nil {
+                    // The new key lives as long as the download has left.
+                    $0.licensedAt = t
+                    $0.seconds = a.grant.seconds
+                    $0.expiresAt = OfflineRules.end(from: t, seconds: a.grant.seconds)
                 }
+            }) else { return }
+            startTask(updated, playlist: try a.data.playlistUrl(a.video))
+        } catch {
+            let e = toError(error)
+            if let reason = e.reason, Self.gone.contains(reason) {
+                revokeLocal(r, e)
+            } else if let failed = store.update(r, { $0.failure = e.reason ?? "network" }) {
+                emitFailed(snapshot(failed), e)
             }
         }
     }
@@ -492,7 +588,7 @@ public final class WolvyDownloads: NSObject {
         guard let token = await pickToken(r, hint: hint) else { return .noToken }
         do {
             let video = try WolvyVideo(videoId: r.videoId, accountId: r.accountId, viewerToken: token)
-            let a = try await ask(video, .init(purpose: "renew", deviceId: deviceId, height: nil, downloadId: r.downloadId))
+            let a = try await ask(video, .init(purpose: "renew", height: nil, downloadId: r.downloadId), viewerId: Self.viewerId(of: r))
             let key = try await fetchKey(identifier: r.keyIdentifier, data: a.data)
             guard let current = store.get(videoId), current.downloadId == r.downloadId, current.isActive else { return .revoked }
             try write(key, to: Self.keyFile(videoId))
@@ -500,7 +596,7 @@ public final class WolvyDownloads: NSObject {
             guard let renewed = store.update(current, {
                 $0.licensedAt = t
                 $0.seconds = a.grant.seconds
-                $0.expiresAt = t + a.grant.seconds
+                $0.expiresAt = OfflineRules.end(from: t, seconds: a.grant.seconds)
                 $0.viewerToken = a.video.viewerToken
             }) else { return .revoked }
             NSLog("[WolvyPlayer] download %@: licence renewed for %lld s", videoId, a.grant.seconds)
@@ -517,18 +613,19 @@ public final class WolvyDownloads: NSObject {
         }
     }
 
-    /// A viewer token that allows downloads and lasts at least a minute: `hint`, the kept one, or the provider's.
-    private func pickToken(_ r: OfflineRecord, hint: String?) async -> String? {
-        func usable(_ t: String?) -> Bool {
-            guard let t, !t.isEmpty, TokenClaims.allowsDownload(t) else { return false }
-            return TokenClaims.expiresAt(t).map { $0 - Self.now() > 60 } ?? true
-        }
+    /// A viewer token for `r`: `hint`, the kept one, or the provider's. It must allow downloads and be
+    /// for `r`'s viewer: Wolvy finds a download only with its viewer's token, and its "not found" to
+    /// another's would delete the download here. `hint` and the kept one must also last a minute.
+    func pickToken(_ r: OfflineRecord, hint: String?) async -> String? {
+        guard let viewer = Self.viewerId(of: r) else { return nil }
+        func usable(_ t: String?) -> Bool { t.map { Self.tokenUsable($0, viewerId: viewer, now: Self.now()) } ?? false }
         if usable(hint) { return hint }
         if usable(r.viewerToken) { return r.viewerToken }
         guard let provider = providers[r.videoId] ?? tokenProvider,
               let video = try? WolvyVideo(videoId: r.videoId, accountId: r.accountId, viewerToken: r.viewerToken.isEmpty ? "-" : r.viewerToken) else { return nil }
         do {
-            guard let t = try await provider(video)?.trimmingCharacters(in: .whitespacesAndNewlines), TokenClaims.allowsDownload(t) else { return nil }
+            guard let t = try await provider(video)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  Self.tokenFits(t, viewerId: viewer) else { return nil }
             return t
         } catch {
             NSLog("[WolvyPlayer] download %@: the token provider failed (%@)", r.videoId, Scrub.summary(error))
@@ -536,15 +633,25 @@ public final class WolvyDownloads: NSObject {
         }
     }
 
-    /// Wolvy says the download is gone: delete the files and key, keep the entry as revoked.
-    private func revokeLocal(_ r: OfflineRecord, _ error: WolvyError) {
+    /// Whether a `hint` or kept token may renew or continue a download of `viewerId`: it fits
+    /// (``tokenFits(_:viewerId:)``) and lasts at least another minute.
+    nonisolated static func tokenUsable(_ token: String, viewerId: String, now: Int64) -> Bool {
+        guard !token.isEmpty, tokenFits(token, viewerId: viewerId) else { return false }
+        return TokenClaims.expiresAt(token).map { $0 - now > 60 } ?? true
+    }
+
+    /// Wolvy says the download `r` is gone: delete its files and key, keep the entry as revoked. Only
+    /// while `r` is still the video's download: an answer about an older one (the video removed and
+    /// downloaded again meanwhile) must not touch the newer one's task, key or captions.
+    func revokeLocal(_ r: OfflineRecord, _ error: WolvyError) {
+        guard let current = store.get(r.videoId), current.downloadId == r.downloadId, current.isActive else { return }
         NSLog("[WolvyPlayer] download %@: revoked (%@)", r.videoId, error.reason ?? "?")
-        tasks.removeValue(forKey: r.videoId)?.cancel()
-        progress[r.videoId] = nil
-        liveBytes[r.videoId] = nil
-        lastEmitted[r.videoId] = nil
-        deleteFiles(r)
-        guard let revoked = store.update(r, {
+        tasks.removeValue(forKey: current.videoId)?.cancel()
+        progress[current.videoId] = nil
+        liveBytes[current.videoId] = nil
+        lastEmitted[current.videoId] = nil
+        deleteFiles(current)
+        guard let revoked = store.update(current, {
             $0.status = OfflineRecord.revoked
             $0.reason = error.reason
             $0.location = nil
@@ -602,7 +709,7 @@ public final class WolvyDownloads: NSObject {
                                                       message: OfflineRules.syncMessage(downloadId: r.downloadId, deleted: deleted, plays: plays)),
                     ]
                 }
-                guard let answer = await postReport(["user_id": account, "downloads": entries]) else { return }
+                guard let answer = await postReport(account, ["user_id": account, "downloads": entries]) else { return }
                 let results = answer["downloads"] as? [[String: Any]] ?? []
                 for (i, item) in sent.enumerated() where i < results.count {
                     settle(item.0, plays: item.1, result: results[i])
@@ -611,34 +718,41 @@ public final class WolvyDownloads: NSObject {
         }
     }
 
-    private func postReport(_ body: [String: Any]) async -> [String: Any]? {
-        var request = URLRequest(url: source.apiBase.appendingPathComponent("app_offline_sync"), timeoutInterval: 20)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        source.baseHeaders.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-        request.setValue(deviceId, forHTTPHeaderField: "X-Wolvy-Device")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (data, response) = try? await URLSession.shared.data(for: request) else {
-            NSLog("[WolvyPlayer] downloads: report not sent now (network)")
+    /// One signed report (purpose `sync`, with `X-Wolvy-Device`). A key Wolvy no longer takes is
+    /// proven again once.
+    private func postReport(_ account: Int64, _ body: [String: Any]) async -> [String: Any]? {
+        guard let bytes = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        for attempt in 0 ..< 2 {
+            guard let request = await source.syncRequest(accountId: account, body: bytes, userAgent: userAgent) else {
+                NSLog("[WolvyPlayer] downloads: report not sent now (the app is not verified)")
+                return nil
+            }
+            guard let (data, response) = try? await source.session.data(for: request) else {
+                NSLog("[WolvyPlayer] downloads: report not sent now (network)")
+                return nil
+            }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if let json, WolvyPlaybackData.string(json["status"]) == "success" { return json }
+            let code = WolvyPlaybackData.string(json?["code"])
+            if attempt == 0, code == "app_key_expired" || code == "app_key_invalid" {
+                await source.invalidateKey()
+                continue
+            }
+            NSLog("[WolvyPlayer] downloads: report refused (HTTP %d, %@)", status, code ?? "?")
             return nil
         }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              WolvyPlaybackData.string(json["status"]) == "success" else {
-            NSLog("[WolvyPlayer] downloads: report refused (HTTP %d)", status)
-            return nil
-        }
-        return json
+        return nil
     }
 
-    private func settle(_ r: OfflineRecord, plays: [OfflinePlay], result: [String: Any]) {
+    func settle(_ r: OfflineRecord, plays: [OfflinePlay], result: [String: Any]) {
         guard let outcome = WolvyPlaybackData.string(result["result"]) else { return }
         let deleted = r.status == OfflineRecord.deleted
         let ids = Set(plays.map(\.id))
-        // ok: stored. bad_signature or invalid: they never will be. Either way they go.
-        let current = store.update(r) { rec in rec.plays.removeAll { ids.contains($0.id) || (!$0.open && $0.seconds <= 0) } } ?? r
+        // ok: stored. bad_signature or invalid: they never will be. Either way they go. A record no
+        // longer kept as it was sent (removed, or the video downloaded again meanwhile): nothing to do,
+        // and nothing of the video's newer download is touched.
+        guard let current = store.update(r, { rec in rec.plays.removeAll { ids.contains($0.id) || (!$0.open && $0.seconds <= 0) } }) else { return }
         let state = WolvyPlaybackData.string(result["state"]) ?? ""
         if deleted, ["ok", "not_found", "bad_signature", "invalid"].contains(outcome) {
             store.drop(current)
@@ -667,16 +781,20 @@ public final class WolvyDownloads: NSObject {
         case failed(WolvyError)
     }
 
-    /// The downloaded copy of `video`, or nil to stream. An ended licence is renewed first when
-    /// the phone is online; one past half its life is renewed in the background. The stored key
-    /// has the last word: when the clock says ended but the phone is offline, it is tried anyway.
+    /// The downloaded copy of `video`, or nil to stream. Only for the viewer it was downloaded
+    /// for: `video`'s token must name that viewer (``sameViewer(_:_:)``). An ended licence is
+    /// renewed first when the phone is online; one past half its life is renewed in the
+    /// background. The stored key has the last word: when the clock says ended but the phone is
+    /// offline, it is tried anyway.
     func openLocal(_ video: WolvyVideo, assumeEnded: Bool = false) async -> Local? {
         guard let r = store.get(video.videoId), r.accountId == video.accountId, r.isActive, r.done,
-              let location = r.location else { return nil }
+              let location = r.location, Self.sameViewer(r, video) else { return nil }
         guard FileManager.default.fileExists(atPath: Self.mediaUrl(location).path),
               FileManager.default.fileExists(atPath: Self.keyFile(r.videoId).path) else {
-            // Deleted outside the app (Settings → iPhone Storage): download it again.
+            // Deleted outside the app (Settings → iPhone Storage), or the key is gone: download it again
+            // (a restart fetches a missing key too). Media left behind is deleted: the record no longer names it.
             if let lost = store.update(r, { $0.done = false; $0.location = nil; $0.failure = "download_missing" }) {
+                try? FileManager.default.removeItem(at: Self.mediaUrl(location))
                 emitFailed(snapshot(lost), WolvyError(.playbackError, "The downloaded files are missing.", reason: "download_missing"))
             }
             return nil
@@ -701,6 +819,20 @@ public final class WolvyDownloads: NSObject {
         data.captions = data.captions.filter { current.captionLanguages.contains($0.language) }
         return .play(LocalCopy(videoId: current.videoId, media: Self.mediaUrl(loc), keyFile: Self.keyFile(current.videoId),
                                data: data, captionLanguages: current.captionLanguages, height: current.height))
+    }
+
+    /// Whether `video`'s viewer token is for the viewer `r` was downloaded for: the token's `vid`
+    /// is the viewer id Wolvy answered with the download. No viewer on either side: no.
+    nonisolated static func sameViewer(_ r: OfflineRecord, _ video: WolvyVideo) -> Bool {
+        guard let stored = viewerId(of: r), let viewer = TokenClaims.viewerId(video.viewerToken) else { return false }
+        return stored == viewer
+    }
+
+    /// The viewer `r` was downloaded for: the viewer id Wolvy answered with it, or nil.
+    nonisolated static func viewerId(of r: OfflineRecord) -> String? {
+        guard let json = (try? JSONSerialization.jsonObject(with: r.meta)) as? [String: Any],
+              let stored = WolvyPlaybackData.string(json["viewer_id"]), !stored.isEmpty else { return nil }
+        return stored
     }
 
     /// After FairPlay refused the stored key while playing: renewed (play again) or the error to show.
@@ -791,7 +923,7 @@ public final class WolvyDownloads: NSObject {
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await WolvyNetwork.session.data(for: request)
         } catch {
             throw WolvyError(.networkError, "The video could not be reached.", reason: "network", detail: Scrub.summary(error))
         }
@@ -816,7 +948,8 @@ public final class WolvyDownloads: NSObject {
     /// Adopts the tasks the background session kept across app launches.
     private func adopt(_ found: [AVAssetDownloadTask]) {
         for task in found {
-            guard let id = task.taskDescription, let r = store.get(id), r.isActive, !r.done, tasks[id] == nil else {
+            guard let id = task.taskDescription, let r = store.get(id), r.isActive, !r.done, tasks[id] == nil,
+                  r.taskId == nil || r.taskId == task.taskIdentifier else {
                 if let id = task.taskDescription, tasks[id] !== task { task.cancel() }
                 continue
             }
@@ -863,13 +996,28 @@ public final class WolvyDownloads: NSObject {
 
     // MARK: - The download session's events (main queue)
 
+    /// Whether a download task's event (finished, completed) is the record's: the task this run
+    /// started or adopted (`knownTaskId`), or, when the background session reports before its
+    /// tasks are adopted at launch, the task the record names. Anything else is stale.
+    nonisolated static func taskEventBelongs(record: OfflineRecord?, knownTaskId: Int?, taskId: Int) -> Bool {
+        guard let r = record, r.isActive, !r.done else { return false }
+        if let knownTaskId { return knownTaskId == taskId }
+        return r.taskId == nil || r.taskId == taskId
+    }
+
     fileprivate func finishedTo(_ task: AVAssetDownloadTask, location: URL) {
-        guard let id = task.taskDescription, tasks[id] === task, let r = store.get(id), r.isActive else {
+        guard let id = task.taskDescription, let r = store.get(id),
+              Self.taskEventBelongs(record: r, knownTaskId: tasks[id]?.taskIdentifier, taskId: task.taskIdentifier) else {
             // Removed or replaced meanwhile: don't keep the files.
             try? FileManager.default.removeItem(at: location)
             return
         }
-        store.update(r) { $0.location = location.relativePath }
+        // A relaunch in the background: the session can report before getAllTasks adopted the task.
+        if tasks[id] == nil { tasks[id] = task }
+        store.update(r) {
+            $0.location = location.relativePath
+            $0.failure = nil
+        }
     }
 
     fileprivate func loaded(_ task: AVAssetDownloadTask, fraction: Double) {
@@ -879,11 +1027,14 @@ public final class WolvyDownloads: NSObject {
     }
 
     fileprivate func completed(_ task: URLSessionTask, error: Error?) {
-        guard let id = task.taskDescription, let asset = task as? AVAssetDownloadTask, tasks[id] === asset else { return }
+        guard let id = task.taskDescription, let asset = task as? AVAssetDownloadTask else { return }
+        let r = store.get(id)
+        let belongs = Self.taskEventBelongs(record: r, knownTaskId: tasks[id]?.taskIdentifier, taskId: asset.taskIdentifier)
+        guard belongs || tasks[id] === asset else { return }
         tasks[id] = nil
         lastEmitted[id] = nil
         let received = max(liveBytes.removeValue(forKey: id) ?? 0, asset.countOfBytesReceived)
-        guard let r = store.get(id), r.isActive else { return }
+        guard belongs, let r else { return }
         if let error {
             if (error as NSError).domain == NSURLErrorDomain, (error as NSError).code == NSURLErrorCancelled { return }
             let e = toError(error)
@@ -891,7 +1042,7 @@ public final class WolvyDownloads: NSObject {
             return
         }
         let bytes = r.location.map { Self.size(of: Self.mediaUrl($0)) }.flatMap { $0 > 0 ? $0 : nil } ?? max(r.bytes, received)
-        guard let done = store.update(r, { $0.done = true; $0.bytes = bytes; $0.paused = false }) else { return }
+        guard let done = store.update(r, { $0.done = true; $0.bytes = bytes; $0.paused = false; $0.failure = nil }) else { return }
         progress[id] = nil
         emitState(snapshot(done))
     }
@@ -924,6 +1075,12 @@ extension WolvyDownloads: AVAssetDownloadDelegate {
     }
 }
 
+/// `dump` and the debugger's descriptions show no download state (it holds viewer tokens and
+/// report keys).
+extension WolvyDownloads: CustomReflectable {
+    public nonisolated var customMirror: Mirror { Mirror(self, children: [:], displayStyle: .class) }
+}
+
 /// `app_render_video` with a purpose, as a playback source, so a download refreshes its token as streaming does.
 private struct OfflineAskSource: WolvyPlaybackSource {
     let base: WolvyAppRenderVideoSource
@@ -932,6 +1089,36 @@ private struct OfflineAskSource: WolvyPlaybackSource {
     func fetch(video: WolvyVideo, sessionId: String?) async throws -> WolvyPlaybackData {
         try await base.fetchOffline(video: video, ask: ask)
     }
+}
+
+/// The downloads being prepared, each with its own mark. ``WolvyDownloads/remove(_:)`` ends a
+/// video's entry, and a new download of the same video begins another with a new mark, so only the
+/// prepare that still holds the video's mark may finish it or clean up after it.
+struct Preparations {
+    private var entries: [String: (mark: UUID, download: WolvyDownload)] = [:]
+
+    subscript(videoId: String) -> WolvyDownload? { entries[videoId]?.download }
+    var videoIds: [String] { Array(entries.keys) }
+    var downloads: [WolvyDownload] { entries.values.map(\.download) }
+
+    /// A new prepare of `download`'s video: its mark.
+    mutating func begin(_ download: WolvyDownload) -> UUID {
+        let mark = UUID()
+        entries[download.videoId] = (mark, download)
+        return mark
+    }
+
+    /// Whether the prepare with `mark` still holds `videoId`'s entry.
+    func owns(_ videoId: String, _ mark: UUID) -> Bool { entries[videoId]?.mark == mark }
+
+    /// Ends `videoId`'s entry if `mark` holds it, and returns it.
+    mutating func end(_ videoId: String, _ mark: UUID) -> WolvyDownload? {
+        guard owns(videoId, mark) else { return nil }
+        return entries.removeValue(forKey: videoId)?.download
+    }
+
+    /// Ends `videoId`'s entry whichever prepare holds it (the download was removed).
+    mutating func cancel(_ videoId: String) -> WolvyDownload? { entries.removeValue(forKey: videoId)?.download }
 }
 
 private final class WeakDownloadListener {
