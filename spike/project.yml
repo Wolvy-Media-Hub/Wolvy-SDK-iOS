@@ -1,4 +1,4 @@
-# Phase 4 step 2 spike: FairPlay, the CDN path form and old videos from an iOS app.
+# Spike: FairPlay, the CDN path form and old videos from an iOS app.
 # Generate the Xcode project with `xcodegen` in this folder (brew install xcodegen).
 name: WolvySpike
 options:

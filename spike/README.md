@@ -1,8 +1,8 @@
-# iOS spike (SDK plan phase 4, step 2)
+# iOS spike: FairPlay and the CDN from an app
 
-A throwaway app that answers the phase's unknowns on a real iPhone before the SDK is written:
+A throwaway app that answered the unknowns on a real iPhone before the SDK was written:
 
-1. **FairPlay from an app.** The certificate (`wolvy.net/api/process_videos/fairplay.cer`) and the licence proxy (`process_videos/fairplay`) with no browser origin. Needs Wolvy-Video-APIs#8 deployed.
+1. **FairPlay from an app.** The certificate (`wolvy.net/api/process_videos/fairplay.cer`) and the licence proxy (`process_videos/fairplay`) with no browser origin.
 2. **The CDN from AVPlayer.** The HLS path form `/p/{cdn_token}/{exp}/{session}/{account}/{video}/hls/playlist.m3u8` on `{server}.wolvy-cdn.net`.
 3. **Old videos.** A title packaged before the separate FairPlay key (the licence proxy falls back to the audio key).
 

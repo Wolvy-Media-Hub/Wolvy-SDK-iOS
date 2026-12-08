@@ -12,7 +12,9 @@ import UIKit
 /// ```
 ///
 /// iOS itself keeps FairPlay video out of screenshots, recordings and screen mirroring (the
-/// picture is black there). Call it on the main thread.
+/// picture is black there). While the account's watermark is on, AirPlay and external screens get
+/// no video route either (they would show the picture without the watermark). Call it on the main
+/// thread.
 @MainActor
 public final class WolvyPlayer: NSObject {
     /// This SDK's version, sent to Wolvy as `X-Wolvy-SDK: wolvy-ios/<version>`.
@@ -92,8 +94,9 @@ public final class WolvyPlayer: NSObject {
 
     /// Loads `video` (and stops whatever was playing). Playback starts when the video is ready, if `autoplay`.
     ///
-    /// - Parameter preferDownload: when the video is downloaded (``WolvyDownloads``), play the
-    ///   copy on the phone, online or not; false streams it.
+    /// - Parameter preferDownload: when the video is downloaded (``WolvyDownloads``) by the same
+    ///   viewer (the `vid` of `video`'s token is the viewer the download was made for), play the
+    ///   copy on the phone, online or not; false streams it. Another viewer's token streams.
     public func load(_ video: WolvyVideo, autoplay: Bool = true, preferDownload: Bool = true) throws {
         if released { throw Self.destroyed }
         closeLocalPlay()
@@ -146,6 +149,7 @@ public final class WolvyPlayer: NSObject {
         guard let local else { return }
         configureAudioSession()
         tearDownItem()
+        applyExternalPlayback(local.data)
         licenceFailure = nil
         localRecovering = false
         let asset = AVURLAsset(url: local.media)
@@ -252,10 +256,20 @@ public final class WolvyPlayer: NSObject {
         guard let video, let data else { return }
         configureAudioSession()
         tearDownItem()
+        applyExternalPlayback(data)
         licenceFailure = nil
-        let asset = AVURLAsset(url: data.playlistUrl(video))
-        let keys = FairPlayKeys(licenceUrl: data.licenceUrl, certificateUrl: data.certificateUrl, userAgent: userAgent,
-                                licenceHeaders: { data.licenceHeaders() }) { [weak self] failure in
+        let playlist: URL
+        let licence: URL
+        do {
+            playlist = try data.playlistUrl(video)
+            licence = try data.licenceUrl
+        } catch {
+            fail(error as? WolvyError ?? WolvyPlaybackData.badAddress)
+            return
+        }
+        let asset = AVURLAsset(url: playlist)
+        let keys = FairPlayKeys(licenceUrl: licence, certificateUrl: data.certificateUrl, userAgent: userAgent,
+                                licenceHeaders: { spc in data.licenceHeaders(body: spc) }) { [weak self] failure in
             Task { @MainActor in self?.licenceFailure = failure }
         }
         keys.attach(asset)
@@ -295,6 +309,15 @@ public final class WolvyPlayer: NSObject {
         keys = nil
         localKeys?.expire()
         localKeys = nil
+    }
+
+    /// AirPlay and external screens play the video without the app's views, so without the
+    /// watermark: while the account's watermark is on, the video stays on the phone's screen
+    /// (an AirPlay route can then only mirror the screen, where FairPlay video is black).
+    func applyExternalPlayback(_ data: WolvyPlaybackData?) {
+        let watermarked = data?.watermark.enabled == true
+        avPlayer.allowsExternalPlayback = !watermarked
+        avPlayer.usesExternalPlaybackWhileExternalScreenIsActive = false
     }
 
     /// A video player's audio should play with the silent switch on; an app that set its own category keeps it.
@@ -610,12 +633,14 @@ public final class WolvyPlayer: NSObject {
         let gen = generation
         let agent = userAgent
         Task { [weak self] in
-            var request = URLRequest(url: url, timeoutInterval: 20)
-            request.setValue(agent, forHTTPHeaderField: "User-Agent")
             var parsed: [Cue] = []
-            if let (body, response) = try? await URLSession.shared.data(for: request),
-               let status = (response as? HTTPURLResponse)?.statusCode, (200 ... 299).contains(status) {
-                parsed = VttParser.parse(String(decoding: body, as: UTF8.self))
+            if let url {
+                var request = URLRequest(url: url, timeoutInterval: 20)
+                request.setValue(agent, forHTTPHeaderField: "User-Agent")
+                if let (body, response) = try? await WolvyNetwork.session.data(for: request),
+                   let status = (response as? HTTPURLResponse)?.statusCode, (200 ... 299).contains(status) {
+                    parsed = VttParser.parse(String(decoding: body, as: UTF8.self))
+                }
             }
             guard let self, !self.released, gen == self.generation, self.captionLanguage == language else { return }
             self.cues = parsed
@@ -712,6 +737,12 @@ public final class WolvyPlayer: NSObject {
     private func emit(_ call: (WolvyPlayerListener) -> Void) {
         for listener in listeners.compactMap(\.value) { call(listener) }
     }
+}
+
+/// `dump` and the debugger's descriptions show no token: the player holds the video (its viewer
+/// token) and the licence address (the licence token).
+extension WolvyPlayer: CustomReflectable {
+    public nonisolated var customMirror: Mirror { Mirror(self, children: [:], displayStyle: .class) }
 }
 
 private final class WeakListener {

@@ -31,7 +31,7 @@ final class SampleModel: ObservableObject, WolvyPlayerListener, WolvyDownloadLis
     }
 
     let player = WolvyPlayer()
-    /// Public text, so Sauce Labs' device log shows it (NSLog's text shows there as `<private>`).
+    /// Public text, so a remote device cloud's device log shows it (NSLog's text shows there as `<private>`).
     private static let logger = Logger(subsystem: "net.wolvy.player.sample", category: "sample")
     @Published var log: [Line] = []
     @Published var fullscreen = false
@@ -44,7 +44,7 @@ final class SampleModel: ObservableObject, WolvyPlayerListener, WolvyDownloadLis
     }
 
     /// The team that signed this copy, from its provisioning profile: what app protection must
-    /// list (Sauce Labs re-signs uploaded apps with its own team).
+    /// list (remote device clouds re-sign uploaded apps with their own team).
     private static func signingTeam() -> String {
         guard let plist = profile() else { return "no provisioning profile (App Store or simulator)" }
         let teams = (plist["TeamIdentifier"] as? [String])?.joined(separator: ",") ?? "?"
@@ -112,7 +112,7 @@ final class SampleModel: ObservableObject, WolvyPlayerListener, WolvyDownloadLis
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         let line = "\(formatter.string(from: Date())) \(text)"
-        Self.logger.log("[WolvySample] \(line, privacy: .public)")   // also in the device log (Sauce Labs shows it)
+        Self.logger.log("[WolvySample] \(line, privacy: .public)")   // also in the device log (remote device clouds show it)
         log.append(Line(text: line))
     }
 

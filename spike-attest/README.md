@@ -1,4 +1,4 @@
-# Spike B: App Attest for a customer's app (phase 5)
+# Spike: App Attest for a customer's app
 
 App id `net.wolvy.spike.attest`. It runs App Attest the way the SDK would:
 - `generateKey`, then `attestKey` over the hash of
@@ -17,7 +17,7 @@ App id `net.wolvy.spike.attest`. It runs App Attest the way the SDK would:
 The raw attestation and assertion go to the device log in numbered chunks (`WolvyAttest`), so the
 PHP verifier can be tested on real objects.
 
-**Build** (unsigned, for Sauce Labs, which re-signs):
+**Build** (unsigned, for a remote device cloud that re-signs it):
 
 ```bash
 xcodegen
@@ -27,5 +27,4 @@ xcodebuild -scheme WolvyAttestSpike -configuration Release -sdk iphoneos CODE_SI
 Then zip `Payload/WolvyAttestSpike.app` as an `.ipa`. In the simulator App Attest is not
 supported, so only the first lines show.
 
-**Not the SDK.** Kit and steps: `deploy/sdk-attest-spike/` in the workspace. Design:
-`future plans/sdk-plan/phase-5-attestation.md`.
+**Not the SDK.**

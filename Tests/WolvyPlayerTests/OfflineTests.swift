@@ -107,6 +107,14 @@ final class OfflineRulesTests: XCTestCase {
         XCTAssertTrue(TokenClaims.allowsDownload(jwt))
     }
 
+    func testTheTokensViewerIsRead() {
+        XCTAssertEqual(TokenClaims.viewerId(token(payload: #"{"vid":"student-1","exp":1}"#)), "student-1")
+        XCTAssertEqual(TokenClaims.viewerId(token(payload: #"{"vid":42}"#)), "42")
+        XCTAssertNil(TokenClaims.viewerId(token(payload: #"{"vid":""}"#)))
+        XCTAssertNil(TokenClaims.viewerId(token(payload: #"{"exp":1}"#)))
+        XCTAssertNil(TokenClaims.viewerId("garbage"))
+    }
+
     func testAnEndedKeyIsRecognisedInTheErrorChain() {
         let ended = NSError(domain: "CoreMediaErrorDomain", code: -42800)
         XCTAssertTrue(OfflineRules.isExpiredKey(ended))
@@ -190,14 +198,34 @@ final class OfflineAnswerTests: XCTestCase {
     }
 }
 
+func offlineRecord(_ id: String, downloadId: Int64, status: String = OfflineRecord.active, meta: String = "{}",
+                   done: Bool = true, taskId: Int? = nil) -> OfflineRecord {
+    var r = OfflineRecord(videoId: id, accountId: 33, viewerToken: "t", downloadId: downloadId, reportKey: "k", seconds: 86_400,
+                          licensedAt: 1000, expiresAt: 87_400, tier: "HD", height: 720, bandwidth: 2_400_000, title: "T",
+                          keyIdentifier: "skd://\(id)", serverId: "25001", location: "Library/x.movpkg", done: done, bytes: 10,
+                          paused: false, failure: nil, meta: Data(meta.utf8), status: status, reason: nil,
+                          plays: [OfflinePlay(id: "p1", startedAt: 1, seconds: 2, position: 3, open: true)],
+                          captionLanguages: ["en"], createdAt: 1000)
+    r.taskId = taskId
+    return r
+}
+
 final class OfflineStoreTests: XCTestCase {
     private func record(_ id: String, downloadId: Int64, status: String = OfflineRecord.active) -> OfflineRecord {
-        OfflineRecord(videoId: id, accountId: 33, viewerToken: "t", downloadId: downloadId, reportKey: "k", seconds: 86_400,
-                      licensedAt: 1000, expiresAt: 87_400, tier: "HD", height: 720, bandwidth: 2_400_000, title: "T",
-                      keyIdentifier: "skd://\(id)", serverId: "25001", location: "Library/x.movpkg", done: true, bytes: 10,
-                      paused: false, failure: nil, meta: Data("{}".utf8), status: status, reason: nil,
-                      plays: [OfflinePlay(id: "p1", startedAt: 1, seconds: 2, position: 3, open: true)],
-                      captionLanguages: ["en"], createdAt: 1000)
+        offlineRecord(id, downloadId: downloadId, status: status)
+    }
+
+    func testTheTaskIdIsKeptAndOldRecordsStillRead() throws {
+        let r = offlineRecord("a", downloadId: 1, taskId: 7)
+        XCTAssertEqual(OfflineStore.decode(OfflineStore.encode([r])).first?.taskId, 7)
+        // A list written before the task id existed.
+        var json = try XCTUnwrap(try JSONSerialization.jsonObject(with: OfflineStore.encode([offlineRecord("b", downloadId: 2)])) as? [String: Any])
+        var downloads = try XCTUnwrap(json["downloads"] as? [[String: Any]])
+        downloads[0]["taskId"] = nil
+        json["downloads"] = downloads
+        let old = OfflineStore.decode(try JSONSerialization.data(withJSONObject: json))
+        XCTAssertEqual(old.count, 1)
+        XCTAssertNil(old.first?.taskId)
     }
 
     func testRecordsSurviveEncoding() throws {
@@ -240,4 +268,391 @@ final class OfflineStoreTests: XCTestCase {
         again.drop(deleted)
         XCTAssertEqual(OfflineStore(dir: dir).all().map(\.downloadId), [2])
     }
+}
+
+/// The downloaded copy, the background session and the token providers.
+final class DownloadsTests: XCTestCase {
+    private let meta = #"{"server_id":"25001","viewer_id":"student-1"}"#
+
+    func testADownloadedCopyPlaysOnlyForItsViewer() throws {
+        let r = offlineRecord("v", downloadId: 1, meta: meta)
+        func video(_ payload: String) throws -> WolvyVideo { try WolvyVideo(videoId: "v", accountId: 33, viewerToken: token(payload: payload)) }
+        XCTAssertTrue(WolvyDownloads.sameViewer(r, try video(#"{"vid":"student-1","exp":1800000000}"#)))
+        XCTAssertFalse(WolvyDownloads.sameViewer(r, try video(#"{"vid":"student-2","exp":1800000000}"#)))
+        XCTAssertFalse(WolvyDownloads.sameViewer(r, try video(#"{"vid":"Student-1"}"#)))
+        XCTAssertFalse(WolvyDownloads.sameViewer(r, try video(#"{"exp":1800000000}"#)))
+        XCTAssertFalse(WolvyDownloads.sameViewer(r, try WolvyVideo(videoId: "v", accountId: 33, viewerToken: "any-token")))
+        // No viewer kept with the download: nobody's copy.
+        let noViewer = offlineRecord("v", downloadId: 1, meta: #"{"server_id":"25001"}"#)
+        XCTAssertFalse(WolvyDownloads.sameViewer(noViewer, try video(#"{"vid":"student-1"}"#)))
+    }
+
+    func testTaskEventsFindTheirRecordBeforeAdoption() {
+        let r = offlineRecord("v", downloadId: 1, done: false, taskId: 7)
+        // The task this run knows.
+        XCTAssertTrue(WolvyDownloads.taskEventBelongs(record: r, knownTaskId: 7, taskId: 7))
+        XCTAssertFalse(WolvyDownloads.taskEventBelongs(record: r, knownTaskId: 9, taskId: 7))
+        // A background relaunch: the session reports before getAllTasks adopted the task.
+        XCTAssertTrue(WolvyDownloads.taskEventBelongs(record: r, knownTaskId: nil, taskId: 7))
+        XCTAssertFalse(WolvyDownloads.taskEventBelongs(record: r, knownTaskId: nil, taskId: 8))
+        XCTAssertTrue(WolvyDownloads.taskEventBelongs(record: offlineRecord("v", downloadId: 1, done: false), knownTaskId: nil, taskId: 8))
+        // Removed, revoked or already complete: the files are not kept.
+        XCTAssertFalse(WolvyDownloads.taskEventBelongs(record: nil, knownTaskId: nil, taskId: 7))
+        XCTAssertFalse(WolvyDownloads.taskEventBelongs(record: offlineRecord("v", downloadId: 1, status: OfflineRecord.revoked, done: false, taskId: 7),
+                                                       knownTaskId: nil, taskId: 7))
+        XCTAssertFalse(WolvyDownloads.taskEventBelongs(record: offlineRecord("v", downloadId: 1, done: true, taskId: 7), knownTaskId: nil, taskId: 7))
+    }
+
+    @MainActor
+    func testTokenProvidersAreClearedAndRemovedWithTheirDownload() throws {
+        let downloads = WolvyDownloads.shared
+        defer { downloads.clearTokenProviders() }
+        let provider: WolvyViewerTokenProvider = { _ in "fresh" }
+        downloads.tokenProvider = provider
+        downloads.keepProvider(try WolvyVideo(videoId: "va", accountId: 33, viewerToken: "t", tokenProvider: provider))
+        downloads.keepProvider(try WolvyVideo(videoId: "vb", accountId: 33, viewerToken: "t", tokenProvider: provider))
+        downloads.keepProvider(try WolvyVideo(videoId: "vc", accountId: 33, viewerToken: "t"))
+        XCTAssertEqual(Set(downloads.providers.keys), ["va", "vb"])
+
+        downloads.remove("va")
+        XCTAssertEqual(Set(downloads.providers.keys), ["vb"])
+        XCTAssertNotNil(downloads.tokenProvider)
+
+        downloads.clearTokenProviders()
+        XCTAssertTrue(downloads.providers.isEmpty)
+        XCTAssertNil(downloads.tokenProvider)
+
+        downloads.tokenProvider = provider
+        downloads.keepProvider(try WolvyVideo(videoId: "vd", accountId: 33, viewerToken: "t", tokenProvider: provider))
+        downloads.removeAll()
+        XCTAssertTrue(downloads.providers.isEmpty)
+        XCTAssertNotNil(downloads.tokenProvider) // removeAll leaves the app's own provider
+    }
+
+    func testThePrivacyManifestShipsWithThePackage() throws {
+        let url = try XCTUnwrap(WolvyResources.privacyManifest)
+        let plist = try XCTUnwrap(try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: Any])
+        XCTAssertEqual(plist["NSPrivacyTracking"] as? Bool, false)
+        XCTAssertEqual((plist["NSPrivacyTrackingDomains"] as? [String])?.isEmpty, true)
+        let apis = try XCTUnwrap(plist["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        var reasons: [String: [String]] = [:]
+        for api in apis { reasons[api["NSPrivacyAccessedAPIType"] as? String ?? ""] = api["NSPrivacyAccessedAPITypeReasons"] as? [String] }
+        XCTAssertEqual(reasons, ["NSPrivacyAccessedAPICategoryUserDefaults": ["CA92.1"],
+                                 "NSPrivacyAccessedAPICategorySystemBootTime": ["35F9.1"]])
+        let collected = try XCTUnwrap(plist["NSPrivacyCollectedDataTypes"] as? [[String: Any]])
+        var types: [String: [String]] = [:]
+        for entry in collected {
+            XCTAssertEqual(entry["NSPrivacyCollectedDataTypeLinked"] as? Bool, true)
+            XCTAssertEqual(entry["NSPrivacyCollectedDataTypeTracking"] as? Bool, false)
+            types[entry["NSPrivacyCollectedDataType"] as? String ?? ""] = entry["NSPrivacyCollectedDataTypePurposes"] as? [String]
+        }
+        // The install's device id (X-Wolvy-Device, downloads), the viewer id from the token, the
+        // country Wolvy derives from the IP address, and playback analytics.
+        let both = ["NSPrivacyCollectedDataTypePurposeAppFunctionality", "NSPrivacyCollectedDataTypePurposeAnalytics"]
+        XCTAssertEqual(types, [
+            "NSPrivacyCollectedDataTypeDeviceID": ["NSPrivacyCollectedDataTypePurposeAppFunctionality"],
+            "NSPrivacyCollectedDataTypeUserID": both,
+            "NSPrivacyCollectedDataTypeCoarseLocation": both,
+            "NSPrivacyCollectedDataTypeProductInteraction": both,
+        ])
+        XCTAssertEqual(collected.count, 4)
+    }
+}
+
+/// An existing download is renewed or continued only with its own viewer's token; anything about
+/// an older download of a video leaves the newer one alone; and each prepare finishes only its own.
+final class DownloadViewerTests: XCTestCase {
+    private let meta = #"{"server_id":"25001","viewer_id":"student-1"}"#
+    private let far: Int64 = 4_102_444_800
+    private var mine: String { token(payload: #"{"vid":"student-1","dl":true,"exp":4102444800}"#) }
+    private var theirs: String { token(payload: #"{"vid":"student-2","dl":true,"exp":4102444800}"#) }
+
+    private func record(_ id: String, downloadId: Int64 = 1, done: Bool = true, kept: String = "t") -> OfflineRecord {
+        var r = offlineRecord(id, downloadId: downloadId, meta: meta, done: done)
+        r.viewerToken = kept
+        r.plays = []
+        return r
+    }
+
+    func testOnlyTheDownloadsViewerRenewsOrContinuesIt() throws {
+        XCTAssertEqual(WolvyDownloads.viewerId(of: record("v")), "student-1")
+        XCTAssertNil(WolvyDownloads.viewerId(of: offlineRecord("v", downloadId: 1)))
+        XCTAssertTrue(WolvyDownloads.tokenFits(mine, viewerId: "student-1"))
+        XCTAssertFalse(WolvyDownloads.tokenFits(theirs, viewerId: "student-1"))
+        XCTAssertFalse(WolvyDownloads.tokenFits(token(payload: #"{"vid":"student-1"}"#), viewerId: "student-1")) // no dl
+        XCTAssertTrue(WolvyDownloads.tokenFits(theirs, viewerId: nil)) // a new download: any viewer
+        XCTAssertTrue(WolvyDownloads.tokenUsable(mine, viewerId: "student-1", now: 1_800_000_000))
+        XCTAssertFalse(WolvyDownloads.tokenUsable(mine, viewerId: "student-1", now: far - 30)) // ends within the minute
+        XCTAssertFalse(WolvyDownloads.tokenUsable(theirs, viewerId: "student-1", now: 1_800_000_000))
+
+        // download(): the same viewer and account continue; another viewer or account, or a revoked one, start over.
+        let r = record("v")
+        XCTAssertTrue(WolvyDownloads.continues(r, with: try WolvyVideo(videoId: "v", accountId: 33, viewerToken: mine)))
+        XCTAssertFalse(WolvyDownloads.continues(r, with: try WolvyVideo(videoId: "v", accountId: 33, viewerToken: theirs)))
+        XCTAssertFalse(WolvyDownloads.continues(r, with: try WolvyVideo(videoId: "v", accountId: 44, viewerToken: mine)))
+        var revoked = r
+        revoked.status = OfflineRecord.revoked
+        XCTAssertFalse(WolvyDownloads.continues(revoked, with: try WolvyVideo(videoId: "v", accountId: 33, viewerToken: mine)))
+    }
+
+    @MainActor
+    func testATokenForAnotherViewerIsNeverPicked() async throws {
+        let downloads = WolvyDownloads.shared
+        defer { downloads.clearTokenProviders() }
+        let given = Box<String?>(nil)
+        downloads.tokenProvider = { _ in given.value }
+
+        // Their token as the hint, as the kept one, and from the provider: none is used.
+        given.value = theirs
+        let none = await downloads.pickToken(record("v", kept: theirs), hint: theirs)
+        XCTAssertNil(none)
+        // The viewer's own, from any of the three.
+        let hinted = await downloads.pickToken(record("v", kept: theirs), hint: mine)
+        XCTAssertEqual(hinted, mine)
+        let kept = await downloads.pickToken(record("v", kept: mine), hint: theirs)
+        XCTAssertEqual(kept, mine)
+        given.value = mine
+        let provided = await downloads.pickToken(record("v", kept: theirs), hint: theirs)
+        XCTAssertEqual(provided, mine)
+        // No viewer kept with the download: no token at all.
+        let unknown = await downloads.pickToken(offlineRecord("v", downloadId: 1), hint: mine)
+        XCTAssertNil(unknown)
+    }
+
+    @MainActor
+    func testARefreshedTokenMustBeTheViewersAndNoProviderIsCalledAfterAClear() async throws {
+        let downloads = WolvyDownloads.shared
+        defer { downloads.clearTokenProviders() }
+        let calls = Box(0)
+        let given = Box<String?>(nil)
+        downloads.tokenProvider = { _ in calls.value += 1; return given.value }
+        let video = try WolvyVideo(videoId: "v", accountId: 33, viewerToken: mine)
+
+        let provider = try XCTUnwrap(downloads.downloadProvider(for: video, viewerId: "student-1"))
+        given.value = theirs
+        let refused = try await provider(video)
+        XCTAssertNil(refused)
+        given.value = mine
+        let taken = try await provider(video)
+        XCTAssertEqual(taken, mine)
+        XCTAssertEqual(calls.value, 2)
+
+        // A request under way when the app clears its providers calls none after.
+        downloads.clearTokenProviders()
+        let afterClear = try await provider(video)
+        XCTAssertNil(afterClear)
+        XCTAssertEqual(calls.value, 2)
+        // One set again serves new requests only.
+        downloads.tokenProvider = { _ in calls.value += 1; return given.value }
+        let stale = try await provider(video)
+        XCTAssertNil(stale)
+        let fresh = try await XCTUnwrap(downloads.downloadProvider(for: video, viewerId: "student-1"))(video)
+        XCTAssertEqual(fresh, mine)
+        XCTAssertEqual(calls.value, 3)
+    }
+
+    func testEachPrepareFinishesOnlyItsOwnEntry() {
+        var p = Preparations()
+        func queued(_ id: String) -> WolvyDownload {
+            WolvyDownload(videoId: id, accountId: 33, title: nil, state: .queued, percent: 0, bytes: 0, height: nil, expiresAt: nil, error: nil)
+        }
+        // download, remove, download: the first prepare's mark no longer holds the video.
+        let first = p.begin(queued("v"))
+        XCTAssertTrue(p.owns("v", first))
+        XCTAssertNotNil(p.cancel("v"))
+        let second = p.begin(queued("v"))
+        XCTAssertFalse(p.owns("v", first))
+        XCTAssertNil(p.end("v", first)) // the first neither finishes nor clears the second's entry
+        XCTAssertNotNil(p["v"])
+        XCTAssertEqual(p.videoIds, ["v"])
+        XCTAssertEqual(p.end("v", second)?.videoId, "v")
+        XCTAssertNil(p["v"])
+        XCTAssertTrue(p.downloads.isEmpty)
+        XCTAssertNil(p.cancel("v"))
+    }
+
+    /// Runs `body` with the shared downloads, then takes the video's records and files away. The
+    /// network tests use downloads that are not done, so the SDK's own maintenance never renews them.
+    @MainActor
+    private func withStore(_ id: String, _ body: (WolvyDownloads) async throws -> Void) async rethrows {
+        let downloads = WolvyDownloads.shared
+        defer {
+            for r in downloads.store.all() where r.videoId == id { downloads.store.drop(r) }
+            try? FileManager.default.removeItem(at: WolvyDownloads.keyFile(id))
+            try? FileManager.default.removeItem(at: WolvyDownloads.captionDir(id))
+        }
+        try await body(downloads)
+    }
+
+    private func touch(_ url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: url)
+    }
+
+    @MainActor
+    func testAnAnswerAboutAnOlderDownloadLeavesTheNewerOneAlone() async throws {
+        let id = "test-stale-answer"
+        try await withStore(id) { downloads in
+            let old = record(id, downloadId: 1)
+            downloads.store.put(old)
+            // The video removed and downloaded again while the report was on its way.
+            downloads.store.put(record(id, downloadId: 2))
+            let key = WolvyDownloads.keyFile(id), caption = WolvyDownloads.captionFile(id, language: "en")
+            try touch(key)
+            try touch(caption)
+
+            downloads.settle(old, plays: [], result: ["result": "not_found"])
+            downloads.settle(old, plays: [], result: ["result": "ok", "state": "revoked"])
+            downloads.revokeLocal(old, WolvyError(.playbackError, "gone", reason: "download_not_found"))
+            XCTAssertEqual(downloads.store.get(id)?.downloadId, 2)
+            XCTAssertEqual(downloads.store.get(id)?.isActive, true)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: key.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: caption.path))
+
+            // An answer about the current one still revokes it.
+            downloads.settle(try XCTUnwrap(downloads.store.get(id)), plays: [], result: ["result": "not_found"])
+            XCTAssertEqual(downloads.store.get(id)?.status, OfflineRecord.revoked)
+            XCTAssertEqual(downloads.store.get(id)?.reason, "download_not_found")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: key.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: caption.path))
+        }
+    }
+
+    @MainActor
+    func testAnAnswerForARemovedDownloadKeepsItsDeletionToReport() async throws {
+        let id = "test-removed-answer"
+        try await withStore(id) { downloads in
+            let sent = record(id, downloadId: 3)
+            downloads.store.put(sent)
+            let deleted = try XCTUnwrap(downloads.store.markDeleted(id))
+            downloads.settle(sent, plays: [], result: ["result": "not_found"])
+            // Still a deletion to report, not dropped or revoked from an old copy.
+            XCTAssertEqual(downloads.store.all().filter { $0.videoId == id }.map(\.status), [OfflineRecord.deleted])
+            downloads.settle(deleted, plays: [], result: ["result": "ok"])
+            XCTAssertTrue(downloads.store.all().filter { $0.videoId == id }.isEmpty)
+        }
+    }
+
+    // MARK: Restarts and renewals against a stubbed Wolvy
+
+    private func stubbedSource() -> WolvyAppRenderVideoSource {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        let wolvy = FakeWolvy()
+        wolvy.answers = [FakeWolvy.setUp, FakeWolvy.key]
+        // `.invalid` never resolves: the FairPlay certificate can't load, so no key is fetched here.
+        return WolvyAppRenderVideoSource(appId: "net.wolvy.test", sdk: "wolvy-ios/1.0.0", apiBase: URL(string: "https://wolvy.invalid/api")!,
+                                         session: URLSession(configuration: config), attestor: wolvy.attestor(FakeAttest(), MemoryStore()),
+                                         clock: { 1_795_288_000 })
+    }
+
+    /// Answers `app_render_video` with `status` and `json`, keeping the bodies sent, and the report with nothing.
+    private func stub(_ status: Int, _ json: [String: Any]) -> Box<[String]> {
+        let bodies = Box<[String]>([])
+        let answer = try! JSONSerialization.data(withJSONObject: json)
+        let report = try! JSONSerialization.data(withJSONObject: ["status": "success", "downloads": []])
+        StubProtocol.handler = { request in
+            guard request.url?.lastPathComponent == "app_render_video" else { return (200, report) }
+            bodies.value.append(StubProtocol.lastBody ?? "")
+            return (status, answer)
+        }
+        return bodies
+    }
+
+    private func grant(_ downloadId: Int64) -> [String: Any] {
+        var a = sampleAnswer
+        a["viewer_id"] = "student-1"
+        a["offline"] = ["download_id": downloadId, "seconds": 3_600, "expires_at": 1_795_291_600, "tier": "HD",
+                        "report_key": String(repeating: "e", count: 64)]
+        return a
+    }
+
+    @MainActor
+    func testARestartFetchesAMissingKeyBeforeTheMedia() async throws {
+        let id = "test-restart-key"
+        try await withStore(id) { downloads in
+            let before = downloads.source
+            defer { downloads.source = before }
+            downloads.source = stubbedSource()
+            let sent = stub(200, grant(5))
+            var r = record(id, downloadId: 5, done: false, kept: mine)
+            r.location = nil
+            r.failure = "download_missing"
+            downloads.store.put(r)
+            try? FileManager.default.removeItem(at: WolvyDownloads.keyFile(id))
+
+            await downloads.restartNow(r, hint: nil)
+            XCTAssertEqual(sent.value.count, 1)
+            XCTAssertTrue(sent.value.first?.hasSuffix("purpose=download&download_id=5") == true)
+            // The key was asked for first; with no key, no media task started.
+            let after = try XCTUnwrap(downloads.store.get(id))
+            XCTAssertEqual(after.failure, "network")
+            XCTAssertNil(after.taskId)
+        }
+    }
+
+    @MainActor
+    func testAnotherViewersTokenNeitherRestartsNorRenewsNorRevokes() async throws {
+        let id = "test-other-viewer"
+        try await withStore(id) { downloads in
+            let before = downloads.source
+            defer { downloads.source = before; downloads.clearTokenProviders() }
+            downloads.source = stubbedSource()
+            let sent = stub(404, ["status": "error", "code": "download_not_found"])
+            let other = theirs
+            downloads.tokenProvider = { _ in other }
+
+            // A stopped download, continued with their token: nothing is sent.
+            let stopped = record(id, downloadId: 6, done: false, kept: theirs)
+            downloads.store.put(stopped)
+            await downloads.restartNow(stopped, hint: theirs)
+            XCTAssertTrue(sent.value.isEmpty)
+            XCTAssertEqual(downloads.store.get(id)?.failure, "viewer_token_required")
+            XCTAssertEqual(downloads.store.get(id)?.isActive, true)
+
+            // Its licence renewed with their token: nothing is sent, nothing is deleted.
+            downloads.store.put(record(id, downloadId: 7, done: false, kept: theirs))
+            try touch(WolvyDownloads.keyFile(id))
+            let renewal = await downloads.renew(id, hint: theirs, force: true)
+            XCTAssertEqual(renewal, .noToken)
+            XCTAssertTrue(sent.value.isEmpty)
+            XCTAssertEqual(downloads.store.get(id)?.isActive, true)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: WolvyDownloads.keyFile(id).path))
+
+            // With the viewer's own token, Wolvy's "not found" means gone: revoked.
+            let gone = await downloads.renew(id, hint: mine, force: true)
+            XCTAssertEqual(gone, .revoked)
+            XCTAssertEqual(sent.value.count, 1)
+            XCTAssertEqual(downloads.store.get(id)?.status, OfflineRecord.revoked)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: WolvyDownloads.keyFile(id).path))
+        }
+    }
+
+    @MainActor
+    func testARenewalNeverRefreshesToAnotherViewersToken() async {
+        let id = "test-refresh-viewer"
+        await withStore(id) { downloads in
+            let before = downloads.source
+            defer { downloads.source = before; downloads.clearTokenProviders() }
+            downloads.source = stubbedSource()
+            // Wolvy refuses the token: the fetcher asks the provider once for a fresh one.
+            let sent = stub(200, ["status": "error", "code": "viewer_token_required"])
+            let asked = Box(0)
+            let other = theirs
+            downloads.tokenProvider = { _ in asked.value += 1; return other }
+            downloads.store.put(record(id, downloadId: 8, done: false, kept: mine))
+            let renewal = await downloads.renew(id, hint: nil, force: true)
+            XCTAssertEqual(renewal, .failed)
+            XCTAssertEqual(asked.value, 1)
+            XCTAssertEqual(sent.value.count, 1) // their token was not sent
+            XCTAssertTrue(sent.value.first?.contains("purpose=renew&download_id=8") == true)
+            XCTAssertEqual(downloads.store.get(id)?.isActive, true)
+        }
+    }
+}
+
+/// A value the tests' closures can change.
+final class Box<T>: @unchecked Sendable {
+    var value: T
+    init(_ value: T) { self.value = value }
 }

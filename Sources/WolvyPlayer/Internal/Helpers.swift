@@ -1,5 +1,28 @@
 import Foundation
 
+/// The session of every request the SDK makes to Wolvy, its CDN and its licence server. Many
+/// carry a token (the viewer token in the body, the licence token in the query, the CDN token in
+/// the path): no URL cache, so none of them is written to the app's `Cache.db`.
+enum WolvyNetwork {
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+}
+
+/// The SDK's own files (the privacy manifest).
+enum WolvyResources {
+    static var privacyManifest: URL? {
+        #if SWIFT_PACKAGE
+        Bundle.module.url(forResource: "PrivacyInfo", withExtension: "xcprivacy")
+        #else
+        nil // CocoaPods builds (the Flutter and React Native packages) ship it in their own resource bundle
+        #endif
+    }
+}
+
 /// Decodes standard or URL-safe base64, with or without padding. Nil when it is not base64.
 enum Base64Lenient {
     static func decode(_ input: String) -> Data? {
@@ -107,7 +130,7 @@ final class ProgressTracker {
     var seconds: Int { watched.count }
 
     func tick(position: Double, duration: Double, playing: Bool) {
-        guard playing, duration > 0 else { lastPos = -1; return }
+        guard playing, duration > 0, position.isFinite, (0 ... WolvyPlaybackData.maxSeconds).contains(position) else { lastPos = -1; return }
         if lastPos >= 0, position >= lastPos, position - lastPos <= 2 {
             var s = Int(lastPos.rounded(.down))
             let end = Int(position.rounded(.down))
@@ -121,7 +144,7 @@ final class ProgressTracker {
     /// Percent with one decimal, 0 to 100, against the whole seconds of `duration`.
     func percent(duration: Double) -> Double {
         guard duration > 0 else { return 0 }
-        let total = max(1, Int(duration.rounded(.down)))
+        let total = max(1, Int(min(duration, WolvyPlaybackData.maxSeconds).rounded(.down)))
         return min(100, (Double(watched.count) / Double(total) * 1000).rounded() / 10)
     }
 

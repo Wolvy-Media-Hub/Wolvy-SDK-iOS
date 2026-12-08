@@ -82,7 +82,14 @@ enum OfflineRules {
 
     /// Whether a licence is due for renewal: more than half of its life used.
     static func renewDue(licensedAt: Int64, seconds: Int64, now: Int64) -> Bool {
-        seconds > 0 && now - licensedAt >= seconds / 2
+        let (used, overflow) = now.subtractingReportingOverflow(licensedAt)
+        return seconds > 0 && (overflow || used >= seconds / 2)
+    }
+
+    /// When a licence of `seconds` fetched at `start` ends (Unix seconds); never overflows.
+    static func end(from start: Int64, seconds: Int64) -> Int64 {
+        let (sum, overflow) = start.addingReportingOverflow(max(0, seconds))
+        return overflow ? .max : sum
     }
 
     /// The text a sync entry's signature covers, exactly as the server builds it:
@@ -171,6 +178,12 @@ enum TokenClaims {
             return n.doubleValue >= 1
         }
         return false
+    }
+
+    /// The viewer a token is for (claim `vid`), or nil.
+    static func viewerId(_ token: String) -> String? {
+        guard let vid = WolvyPlaybackData.string(payload(token)?["vid"]), !vid.isEmpty else { return nil }
+        return vid
     }
 
     /// The token's `exp` (Unix seconds), or nil.

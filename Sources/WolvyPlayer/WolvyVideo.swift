@@ -13,8 +13,9 @@ import Foundation
 /// Return nil when there is none (the player then reports the error).
 public typealias WolvyViewerTokenProvider = @Sendable (WolvyVideo) async throws -> String?
 
-/// The three values a playback needs, the same ones the embed URL carries.
-public struct WolvyVideo: CustomStringConvertible, Sendable {
+/// The three values a playback needs, the same ones the embed URL carries. `print`, `dump` and
+/// `po` show it without the viewer token.
+public struct WolvyVideo: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable, Sendable {
     /// The video's id.
     public let videoId: String
     /// Your Wolvy account id.
@@ -57,8 +58,20 @@ public struct WolvyVideo: CustomStringConvertible, Sendable {
         try WolvyVideo(videoId: videoId, accountId: accountId, viewerToken: token, tokenProvider: tokenProvider)
     }
 
-    /// No token: safe to log.
+    /// No token.
     public var description: String { "WolvyVideo(videoId: \(videoId), accountId: \(accountId))" }
+
+    public var debugDescription: String { description }
+
+    /// No token: the viewer token shows as `[redacted]`.
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "videoId": videoId,
+            "accountId": accountId,
+            "viewerToken": "[redacted]",
+            "tokenProvider": tokenProvider == nil ? "none" : "set",
+        ], displayStyle: .struct)
+    }
 
     /// Reads the three values from an embed URL with a viewer token, as
     /// `POST /v1/videos/{id}/playback-tokens` returns it in `embed_url`:

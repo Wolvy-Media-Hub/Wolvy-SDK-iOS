@@ -434,7 +434,7 @@ public final class WolvyPlayerView: UIView {
 
     static func format(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds > 0 else { return "0:00" }
-        let s = Int(seconds.rounded(.down))
+        let s = Int(min(seconds, WolvyPlaybackData.maxSeconds).rounded(.down))
         return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
     }
 

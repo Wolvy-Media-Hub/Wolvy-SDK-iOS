@@ -5,7 +5,7 @@ import Security
 import UIKit
 import os
 
-/// Phase 5, spike B: App Attest in a customer-like app on a real iPhone (Sauce Labs re-signs it).
+/// Spike: App Attest in a customer-like app on a real iPhone (a remote device cloud re-signs it).
 ///
 /// Answers: is App Attest supported there; which team id does the attestation name (RP ID);
 /// which environment (aaguid) and launch category; does the nonce sit in the leaf certificate as

@@ -12,7 +12,7 @@ struct OfflineRecord: Codable, Equatable {
     let accountId: Int64
     /// The last viewer token that allowed downloads: used again for a renewal while it is valid.
     var viewerToken: String
-    /// The server's row (`offline_licences.id`).
+    /// The download's id on Wolvy.
     let downloadId: Int64
     /// Signs this download's reports (`app_offline_sync`). Derived by the server, given only here.
     let reportKey: String
@@ -47,6 +47,9 @@ struct OfflineRecord: Codable, Equatable {
     /// Caption languages saved next to the media.
     var captionLanguages: [String]
     let createdAt: Int64
+    /// The download task's `taskIdentifier` in the background session: its events find this
+    /// record even before the session's tasks are adopted at launch.
+    var taskId: Int? = nil
 
     var isActive: Bool { status == Self.active }
 

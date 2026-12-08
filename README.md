@@ -56,7 +56,7 @@ let video = try WolvyVideo(videoId: id, accountId: account, viewerToken: tokenFr
 try player.load(video)
 ```
 
-The player asks for a fresh token before it talks to Wolvy when the one it has expires within a minute (it reads the expiry from the token; only Wolvy verifies it), and once more if Wolvy refuses the token. Without a provider, the token must outlive the viewing: a reload after an error needs it again. Tokens never appear in `WolvyError` messages or details.
+The player asks for a fresh token before it talks to Wolvy when the one it has expires within a minute (it reads the expiry from the token; only Wolvy verifies it), and once more if Wolvy refuses the token. Without a provider, the token must outlive the viewing: a reload after an error needs it again. Tokens never appear in `WolvyError` messages or details, and `print`, `dump` and `po` show `WolvyVideo`, `WolvyPlaybackData`, `WolvyPlayer` and `WolvyDownloads` without them. Requests that carry a token use a session with no URL cache.
 
 ## What it does for you
 
@@ -64,6 +64,7 @@ The player asks for a fresh token before it talks to Wolvy when the one it has e
 |---|---|
 | FairPlay | HLS with one FairPlay key for the whole ladder: the certificate and the licence come from Wolvy (the licence token stays inside the SDK) |
 | Screen capture | iOS keeps FairPlay video out of screenshots, screen recordings and mirroring by itself: the picture is black there. `onScreenCaptureChange` tells you when capture starts if you want to react too |
+| AirPlay | While the account's watermark is on, the player turns off external playback (`allowsExternalPlayback = false`): AirPlay and external screens would show the video without the watermark, which your app draws on the phone. AirPlay can then only mirror the screen, where FairPlay video is black. Without the watermark, AirPlay works as usual |
 | Quality | AVPlayer adapts to the network; `setQuality` sets a ceiling (as in Safari) |
 | Recovery | A network drop is ridden out by AVPlayer. A licence or CDN token that ran out, or a longer outage: fresh playback data for the same session, then playback resumes at the same position, up to 3 times (counted again after a minute of good playback) |
 | Analytics | Every media address carries the playback session id, so watch time and usage appear in your dashboard as for the web player |
@@ -79,13 +80,15 @@ Set it up once per app in the dashboard (Settings → Protection → Allowed app
 
 The SDK then proves the app before playback with Apple's App Attest, and Wolvy checks Apple's proof against your team id. A copy signed by anyone else is refused, and only App Store builds are proven unless you allow test builds (TestFlight, Xcode) for your own testing. A proven app plays like Wolvy Player. Without the setup, or when the proof fails, the app plays as before, unless you turn on "Only allow apps that prove they are genuine". `WolvyState.attested` tells you which applies.
 
+The proof also covers a signing key the SDK makes once per install in the phone's Secure Enclave (kept in the Keychain, this device only; the key itself never leaves the hardware). Wolvy answers a key id and no secret, and every request of a proven app (playback data, each FairPlay licence, the download reports) is signed by that key over the exact request, the time and a one-time nonce: traffic read off the phone can't be replayed or used to sign as the app. A device without a Secure Enclave (the simulator) plays unproven.
+
 ## Offline downloads
 
 A viewer downloads a video in your app and watches it without a connection until its licence ends. The video stays encrypted with FairPlay in the app's storage (removed with the app) and plays only on that iPhone or iPad. Wolvy decides who may download, never the app:
 
 - **Your account** turns offline on in the dashboard (every Multi-DRM plan) and sets how many days a download plays (7 by default, up to 30) and how many devices a viewer may hold downloads on (2 by default).
 - **Your server** allows it per viewer: `allow_download: true` (or a number of days) on `POST /v1/videos/{id}/playback-tokens`.
-- **Only proven apps** download: set up app protection first (above). A copy signed by someone else is refused (`attestation_required`).
+- **Only proven apps** download: set up app protection first (above). A copy signed by someone else is refused (`attestation_required`). The device a download counts on is the one whose Secure Enclave key signed it.
 
 Downloads go on in the background. Pass the system's background call on from your app delegate, so a download that finishes while your app is closed is recorded (in SwiftUI, through `@UIApplicationDelegateAdaptor`):
 
@@ -110,15 +113,16 @@ try player.load(WolvyVideo(videoId: videoId, accountId: accountId, viewerToken: 
 
 | | |
 |---|---|
-| `download(_:maxHeight:)` | The tallest quality at or under `maxHeight` (`WolvyDownloads.defaultMaxHeight`, 720) and its audio and captions. The licence is fetched first, so a refusal costs no bandwidth. Calling it again continues a stopped download or renews a due licence. Throws `download_not_supported` in the simulator, where FairPlay doesn't run |
+| `download(_:maxHeight:)` | The tallest quality at or under `maxHeight` (`WolvyDownloads.defaultMaxHeight`, 720) and its audio and captions. The licence is fetched first, so a refusal costs no bandwidth. Calling it again for the same viewer continues a stopped download or renews a due licence; for another viewer (the token's `vid`) or account, the earlier download is deleted and the video downloaded anew. Throws `download_not_supported` in the simulator, where FairPlay doesn't run |
 | `pause(_:)`, `resume(_:)` | By video id |
-| `remove(_:)`, `removeAll()` | Deletes the files and the key, and tells Wolvy (now or when next online), which frees the viewer's device |
+| `remove(_:)`, `removeAll()` | Deletes the files and the key, and tells Wolvy (now or when next online), which frees the viewer's device; the token provider given with the video goes too. **Call `removeAll()` when the viewer signs out** |
+| `clearTokenProviders()` | Removes every token provider: those given with downloads' videos and `tokenProvider`. Call it when the code that registered the providers goes away (a React Native JavaScript reload, a Flutter engine that detaches), then register new ones. Requests already under way call none of the old ones afterwards |
 | `list()`, `get(_:)` | `WolvyDownload`: `state` (`queued`, `downloading`, `paused`, `downloaded`, `expired`, `revoked`, `failed`), `percent`, `bytes`, `height`, `expiresAt`, `error` |
 | `sync()` | Sends offline plays, deletes revoked downloads and renews due licences. The SDK also does it at start, when the network comes back and after each play |
 | Events (`WolvyDownloadListener`) | `onDownloadProgress`, `onDownloadState`, `onDownloadFailed(_:error:)`, `onDownloadRemoved(_:)`, on the main thread |
-| Playing | `player.load(video)` plays the downloaded copy when there is one, with or without a connection; `load(video, preferDownload: false)` streams |
+| Playing | `player.load(video)` plays the downloaded copy when there is one for the same viewer (the `vid` in `video`'s token is the viewer it was downloaded for), with or without a connection; another viewer's token streams. `load(video, preferDownload: false)` streams |
 
-- **Licence time** counts from the download (or the last renewal), played or not, and FairPlay itself enforces the end. While the phone is online, the SDK renews it by itself with a token that allows downloads: the one the video is played with, the one kept with the download while it is valid, or `tokenProvider`'s. An active viewer never sees an expiry; a phone that stays offline past the end gets `download_expired` until it is online again.
+- **Licence time** counts from the download (or the last renewal), played or not, and FairPlay itself enforces the end. While the phone is online, the SDK renews it by itself with a token that allows downloads and is for the download's viewer (its `vid`): the one the video is played with, the one kept with the download while it is valid, or `tokenProvider`'s. Another viewer's token is never used for it, so `tokenProvider` may return the token of whoever is signed in. An active viewer never sees an expiry; a phone that stays offline past the end gets `download_expired` until it is online again.
 - **Revocation:** when you remove a viewer's downloads (dashboard, or `DELETE /v1/viewers/{viewer_id}/downloads`), or the viewer may no longer download, the SDK finds it the next time the phone is online (it asks at start, when the network comes back and after each play) and deletes the files (`revoked`). A phone that never comes online keeps playing until its licence ends: that is the limit of offline DRM everywhere.
 - **Analytics:** a download is not a view. Plays of a downloaded video are kept on the phone and sent when it is online.
 - **iPhone Storage:** iOS lists downloaded videos under your app in Settings → General → iPhone Storage, where the viewer can delete them. The SDK then reports `download_missing`; `download` fetches it again.
@@ -154,7 +158,18 @@ The web Player API's names, so the same code ideas work in every Wolvy SDK. Call
 
 ## Another source of playback data
 
-`WolvyPlayer(source:)` takes any `WolvyPlaybackSource`. The default, `WolvyAppRenderVideoSource`, posts to `https://wolvy.net/api/app_render_video` with `X-Wolvy-Platform: ios`, `X-Wolvy-App-Id` (the bundle id) and `X-Wolvy-SDK: wolvy-ios/<version>`. A source answers with `WolvyPlaybackData.fromJSON(_:)` from an answer of the same shape.
+`WolvyPlayer(source:)` takes any `WolvyPlaybackSource`. The default, `WolvyAppRenderVideoSource`, posts to `https://wolvy.net/api/app_render_video` with `X-Wolvy-Platform: ios`, `X-Wolvy-App-Id` (the bundle id) and `X-Wolvy-SDK: wolvy-ios/<version>`. A source answers with `WolvyPlaybackData.fromJSON(_:)` from an answer of the same shape; it refuses an answer whose `server_id` is not one DNS label (1 to 63 letters, digits or `-`), and numbers that are not finite.
+
+## Privacy manifest
+
+The package ships `PrivacyInfo.xcprivacy`: no tracking and no tracking domains. It declares four collected data types, each linked to the viewer and none used for tracking:
+
+- **Device ID** (app functionality): the id derived from the install's Secure Enclave key, sent with downloads and their reports (`X-Wolvy-Device`).
+- **User ID** (app functionality, analytics): the viewer id from your viewer token, which Wolvy keeps with each playback session and download.
+- **Coarse location** (app functionality, analytics): Wolvy derives the country from the request's IP address, for the account's country rules and the session statistics. The SDK reads no location itself.
+- **Product interaction** (app functionality, analytics): the playback analytics.
+
+It also declares the required-reason APIs it uses: user defaults (`CA92.1`, to remove an id earlier builds kept) and the system boot time (`35F9.1`, to time events within the app). Xcode adds it to your app's privacy report.
 
 ## Build
 
@@ -164,7 +179,7 @@ Xcode 16 or later:
 xcodebuild -scheme WolvyPlayer -destination 'platform=iOS Simulator,name=iPhone 17' test
 ```
 
-`Sample/` is a small SwiftUI app that plays the `embed_url` you paste, downloads it (Download, Remove, List, Sync; Stream skips the downloaded copy) and logs every event (also to the device log); add `net.wolvy.player.sample` (platform iOS) to a test account's Allowed apps. Its Xcode project is generated from `Sample/project.yml` with [XcodeGen](https://github.com/yonaskolb/XcodeGen). FairPlay plays on real iPhones and iPads only, not in the simulator. `spike/` is the phase 4 step 2 test app (FairPlay, the CDN path form and old videos from an app).
+`Sample/` is a small SwiftUI app that plays the `embed_url` you paste, downloads it (Download, Remove, List, Sync; Stream skips the downloaded copy) and logs every event (also to the device log); add `net.wolvy.player.sample` (platform iOS) to a test account's Allowed apps. Its Xcode project is generated from `Sample/project.yml` with [XcodeGen](https://github.com/yonaskolb/XcodeGen). FairPlay plays on real iPhones and iPads only, not in the simulator. `spike/` is the early FairPlay test app (FairPlay, the CDN path form and old videos from an app).
 
 Other Wolvy SDKs: [web](https://github.com/Wolvy-Media-Hub/Wolvy-SDK) · [PHP](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-PHP) · [Node.js](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-Node) · [Android](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-Android) · [Flutter](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-Flutter) · [React Native](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-React-Native)
 

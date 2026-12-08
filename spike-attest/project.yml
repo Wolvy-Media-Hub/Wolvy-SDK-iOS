@@ -1,4 +1,4 @@
-# Phase 5, spike B: App Attest from a customer-like app on a real iPhone (Sauce Labs).
+# Spike: App Attest from a customer-like app on a real iPhone (a remote device cloud).
 # Generate the Xcode project with `xcodegen` in this folder (brew install xcodegen).
 name: WolvyAttestSpike
 options:
