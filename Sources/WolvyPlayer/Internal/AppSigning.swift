@@ -1,9 +1,8 @@
 import CryptoKit
 import Foundation
 
-/// The strings and signatures of app protection, exactly as Wolvy's server makes them
-/// (Wolvy-Backend's app_protection.php and sdk_app_key.php). The tests check them against values
-/// the server's PHP gave.
+/// The strings and signatures of app protection, exactly as Wolvy's server makes them.
+/// The tests check them against values the server gave.
 enum AppSigning {
     /// What the device proves: ties the proof to the server's challenge, the account and the app.
     static func bound(challenge: String, accountId: Int64, platform: String, appId: String) -> String {

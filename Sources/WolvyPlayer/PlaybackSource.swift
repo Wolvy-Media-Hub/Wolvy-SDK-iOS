@@ -33,11 +33,25 @@ public struct WolvyAppRenderVideoSource: WolvyPlaybackSource {
                 sdk: String = "wolvy-ios/\(WolvyPlayer.sdkVersion)",
                 apiBase: URL = WolvyPlaybackData.defaultApiBase,
                 appProtection: Bool = true) {
-        let attestor = appProtection
-            ? AppAttestor(appId: appId, sdk: sdk, apiBase: apiBase, service: AppleAppAttest(),
-                          store: KeychainAttestKeyStore(appId: appId), post: wolvyPostForm(session: .shared))
-            : nil
+        let attestor = appProtection ? Self.sharedAttestor(appId: appId, sdk: sdk, apiBase: apiBase) : nil
         self.init(appId: appId, sdk: sdk, apiBase: apiBase, session: .shared, attestor: attestor)
+    }
+
+    /// One attestor per app id, SDK and API address for the whole process: the player, every
+    /// other player and the downloads share its app keys, so the app proves itself once per run
+    /// (each proof is a round trip, and after the first launch an assertion).
+    private static let attestorLock = NSLock()
+    nonisolated(unsafe) private static var attestors: [String: AppAttestor] = [:]
+
+    private static func sharedAttestor(appId: String, sdk: String, apiBase: URL) -> AppAttestor {
+        let key = "\(appId)|\(sdk)|\(apiBase.absoluteString)"
+        attestorLock.lock()
+        defer { attestorLock.unlock() }
+        if let found = attestors[key] { return found }
+        let made = AppAttestor(appId: appId, sdk: sdk, apiBase: apiBase, service: AppleAppAttest(),
+                               store: KeychainAttestKeyStore(appId: appId), post: wolvyPostForm(session: .shared))
+        attestors[key] = made
+        return made
     }
 
     init(appId: String, sdk: String, apiBase: URL, session: URLSession, attestor: AppAttestor? = nil,
@@ -51,16 +65,38 @@ public struct WolvyAppRenderVideoSource: WolvyPlaybackSource {
     }
 
     public func fetch(video: WolvyVideo, sessionId: String?) async throws -> WolvyPlaybackData {
+        try await withKeyRetry { try await once(video: video, sessionId: sessionId, ask: nil) }
+    }
+
+    /// A download (`purpose` download or renew): the install id in `X-Wolvy-Device`, and for a
+    /// download the height and, to continue one, its row.
+    struct OfflineAsk: Sendable {
+        let purpose: String
+        let deviceId: String
+        let height: Int?
+        let downloadId: Int64?
+    }
+
+    func fetchOffline(video: WolvyVideo, ask: OfflineAsk) async throws -> WolvyPlaybackData {
+        try await withKeyRetry { try await once(video: video, sessionId: nil, ask: ask) }
+    }
+
+    /// Wolvy no longer takes the app key: prove the app again, once.
+    private func withKeyRetry(_ call: () async throws -> WolvyPlaybackData) async throws -> WolvyPlaybackData {
         do {
-            return try await once(video: video, sessionId: sessionId)
+            return try await call()
         } catch let error as WolvyError where attestor != nil && (error.reason == "app_key_expired" || error.reason == "app_key_invalid") {
-            // Wolvy no longer takes the app key: prove the app again, once.
             await attestor?.invalidate()
-            return try await once(video: video, sessionId: sessionId)
+            return try await call()
         }
     }
 
-    private func once(video: WolvyVideo, sessionId: String?) async throws -> WolvyPlaybackData {
+    /// The headers every SDK request to Wolvy carries.
+    var baseHeaders: [String: String] {
+        ["X-Wolvy-Platform": "ios", "X-Wolvy-App-Id": appId, "X-Wolvy-SDK": sdk]
+    }
+
+    private func once(video: WolvyVideo, sessionId: String?, ask: OfflineAsk?) async throws -> WolvyPlaybackData {
         let key = await attestor?.keyFor(video.accountId)
         var request = URLRequest(url: apiBase.appendingPathComponent("app_render_video"), timeoutInterval: 20)
         request.httpMethod = "POST"
@@ -69,6 +105,7 @@ public struct WolvyAppRenderVideoSource: WolvyPlaybackSource {
         request.setValue("ios", forHTTPHeaderField: "X-Wolvy-Platform")
         request.setValue(appId, forHTTPHeaderField: "X-Wolvy-App-Id")
         request.setValue(sdk, forHTTPHeaderField: "X-Wolvy-SDK")
+        if let ask { request.setValue(ask.deviceId, forHTTPHeaderField: "X-Wolvy-Device") }
         if let key {
             let ts = clock()
             request.setValue(key.keyId, forHTTPHeaderField: "X-Wolvy-App-Key-Id")
@@ -82,6 +119,11 @@ public struct WolvyAppRenderVideoSource: WolvyPlaybackSource {
             "vt=\(WolvyPlaybackData.encode(video.viewerToken))",
         ]
         if let sessionId, !sessionId.isEmpty { fields.append("session_id=\(WolvyPlaybackData.encode(sessionId))") }
+        if let ask {
+            fields.append("purpose=\(ask.purpose)")
+            if let height = ask.height { fields.append("height=\(height)") }
+            if let id = ask.downloadId { fields.append("download_id=\(id)") }
+        }
         request.httpBody = fields.joined(separator: "&").data(using: .utf8)
 
         let body: Data

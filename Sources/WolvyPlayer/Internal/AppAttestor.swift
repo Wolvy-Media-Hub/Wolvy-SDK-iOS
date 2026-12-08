@@ -25,7 +25,7 @@ protocol AttestKeyStore: Sendable {
     func delete()
 }
 
-/// App protection (SDK plan phase 5): proves this app to Wolvy with Apple's App Attest, and keeps
+/// App protection: proves this app to Wolvy with Apple's App Attest, and keeps
 /// the app key Wolvy gives back. With the key, app_render_video and the FairPlay licence requests
 /// are signed, and Wolvy treats the app like Wolvy Player.
 ///

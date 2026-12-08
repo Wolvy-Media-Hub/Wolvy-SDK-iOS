@@ -9,7 +9,7 @@ public struct WolvyPlaybackData: Sendable {
     /// The playback session. In every media address (the path form) and sent back when asking again.
     public let sessionId: String?
     /// The licence token. Not readable outside the SDK, so it cannot end up in an app's logs.
-    let licenceToken: String
+    var licenceToken: String
     public let licenceTokenTtlSeconds: Int
     /// The media server, e.g. "25001".
     public let serverId: String
@@ -17,7 +17,7 @@ public struct WolvyPlaybackData: Sendable {
     let cdnExpires: Int64?
     public let poster: URL?
     public let duration: Double?
-    public let captions: [WolvyCaptionTrack]
+    public internal(set) var captions: [WolvyCaptionTrack]
     public let chapters: [WolvyChapter]
     public let moments: [WolvyMoment]
     /// The account's player colour, "#RRGGBB", or nil.
@@ -34,6 +34,39 @@ public struct WolvyPlaybackData: Sendable {
     /// A proven app's key, for the licence signature. Not readable outside the SDK.
     var licenceKey: String?
     var clock: @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970) }
+    /// The video's title (a download's answer has it).
+    public internal(set) var title: String?
+    /// A download or a renewal that Wolvy granted (`purpose` download or renew).
+    var offline: OfflineGrant?
+    /// What a download keeps to play offline (title, look, captions…; no tokens), as JSON.
+    var meta: Data?
+
+    /// What Wolvy granted for one download.
+    struct OfflineGrant: Sendable, Equatable {
+        let downloadId: Int64
+        /// The licence's life, and its end (Unix seconds).
+        let seconds: Int64
+        let expiresAt: Int64
+        let tier: String?
+        /// Signs this download's reports (`app_offline_sync`).
+        let reportKey: String
+        let devicesLimit: Int
+        let devicesUsed: Int
+    }
+
+    /// The fields a download keeps to play offline: the look and the content, never a token.
+    static let metaFields = ["title", "poster", "server_id", "duration", "captions", "chapters", "moments",
+                             "player_color", "viewer_id", "watermark", "app_only_l3", "attested"]
+
+    /// The data a downloaded copy plays with: the kept look and content, no tokens, no session.
+    static func local(meta: Data) -> WolvyPlaybackData? {
+        guard var json = (try? JSONSerialization.jsonObject(with: meta)) as? [String: Any],
+              let server = string(json["server_id"]), !server.isEmpty else { return nil }
+        json["token"] = "-"
+        guard var data = try? fromJSON(json) else { return nil }
+        data.licenceToken = ""
+        return data
+    }
 
     /// The headers of one licence request: a proven app signs it, fresh each time (FairPlay may ask
     /// again later, for a renewal).
@@ -98,7 +131,7 @@ public struct WolvyPlaybackData: Sendable {
             $0.range(of: "^#[0-9A-Fa-f]{6}$", options: .regularExpression) != nil ? $0 : nil
         }
         let ttl = Int(double(json["expires_in"]) ?? 300)
-        return WolvyPlaybackData(
+        var data = WolvyPlaybackData(
             sessionId: string(json["session_id"]).flatMap { $0.isEmpty ? nil : $0 },
             licenceToken: token,
             licenceTokenTtlSeconds: ttl > 0 ? ttl : 300,
@@ -122,6 +155,26 @@ public struct WolvyPlaybackData: Sendable {
             apiBase: apiBase,
             attested: (json["attested"] as? Bool) ?? ((json["attested"] as? NSNumber)?.boolValue ?? false)
         )
+        data.title = string(json["title"]).flatMap { $0.isEmpty ? nil : $0 }
+        if let offline = json["offline"] as? [String: Any] {
+            guard let id = double(offline["download_id"]).map({ Int64($0) }), id > 0,
+                  let reportKey = string(offline["report_key"]), !reportKey.isEmpty else {
+                throw WolvyError(.failed, "The download answer has no download id or report key.", reason: "bad_answer")
+            }
+            let devices = offline["devices"] as? [String: Any]
+            data.offline = OfflineGrant(
+                downloadId: id,
+                seconds: double(offline["seconds"]).map { Int64($0) } ?? 0,
+                expiresAt: double(offline["expires_at"]).map { Int64($0) } ?? 0,
+                tier: string(offline["tier"]).flatMap { $0.isEmpty ? nil : $0 },
+                reportKey: reportKey,
+                devicesLimit: Int(double(devices?["limit"]) ?? 0),
+                devicesUsed: Int(double(devices?["used"]) ?? 0)
+            )
+            let kept = json.filter { metaFields.contains($0.key) && !($0.value is NSNull) }
+            data.meta = try? JSONSerialization.data(withJSONObject: kept)
+        }
+        return data
     }
 
     static func string(_ value: Any?) -> String? {
