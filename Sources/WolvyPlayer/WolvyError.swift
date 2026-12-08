@@ -4,7 +4,7 @@ import Foundation
 /// works in every Wolvy SDK; `reason` says more, for logs and support.
 ///
 /// Reasons from the server are its own codes: `app_not_allowed` (add the app's bundle id in the
-/// dashboard: Settings → Protection → Allowed apps, platform iOS), `viewer_token_required`
+/// dashboard: Settings → Apps → Allowed apps, platform iOS), `viewer_token_required`
 /// (missing, expired or wrongly signed token), `update_required` (this SDK version is too old),
 /// `video_not_found`, `video_not_ready`, `multi_drm_required`, `ip_not_allowed`,
 /// `country_not_allowed`, `viewer_link_locked`, `rate_limited`, `not_available`; with app

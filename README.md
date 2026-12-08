@@ -5,7 +5,7 @@
 Plays Wolvy's DRM-protected video (HLS and FairPlay, through AVPlayer) in your own iPhone or iPad app, with the viewer watermark and the account's look, and with the same methods and events as Wolvy's web Player API and the Android SDK.
 
 - iOS 15 and later.
-- Your app's bundle id must be on your account's **Allowed apps**, platform iOS (Wolvy dashboard → Settings → Protection). An empty list lets no app play.
+- Your app's bundle id must be on your account's **Allowed apps**, platform iOS (Wolvy dashboard → Settings → Apps). An empty list lets no app play.
 - The viewer token is made on **your server**: `POST /v1/videos/{id}/playback-tokens` on the Developer API, or `signViewerToken` in the [PHP](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-PHP) and [Node.js](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-Node) SDKs. Nothing secret goes into the app.
 
 ## Install
@@ -76,7 +76,7 @@ The player asks for a fresh token before it talks to Wolvy when the one it has e
 
 ## App protection
 
-Set it up once per app in the dashboard (Settings → Protection → Allowed apps → Protection): enter your Apple team id. There's nothing to code, and no capability to add.
+Set it up once per app in the dashboard (Settings → Apps → Allowed apps → Protection): enter your Apple team id. There's nothing to code, and no capability to add.
 
 The SDK then proves the app before playback with Apple's App Attest, and Wolvy checks Apple's proof against your team id. A copy signed by anyone else is refused, and only App Store builds are proven unless you allow test builds (TestFlight, Xcode) for your own testing. A proven app plays like Wolvy Player. Without the setup, or when the proof fails, the app plays as before, unless you turn on "Only allow apps that prove they are genuine". `WolvyState.attested` tells you which applies.
 
