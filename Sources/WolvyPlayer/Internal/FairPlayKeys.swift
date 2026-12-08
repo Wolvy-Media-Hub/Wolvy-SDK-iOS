@@ -1,10 +1,10 @@
 import AVFoundation
 
-/// Answers FairPlay key requests for one asset, as the spike proved on an iPhone (SDK plan phase 4
-/// step 2): the application certificate from `process_videos/fairplay.cer`, the SPC posted to
-/// `process_videos/fairplay?token=…` (no Origin: the licence token is an app's, src "sdk", or "app"
-/// for a proven app, whose request also carries the licence signature), the CKC
-/// handed back to the system. The key address in the playlist is `skd://<videoId>`.
+/// Answers FairPlay key requests for one asset: the application certificate from
+/// `process_videos/fairplay.cer`, the SPC posted to `process_videos/fairplay?token=…` (no Origin:
+/// the licence token is an app's, src "sdk", or "app" for a proven app, whose request also carries
+/// the licence signature), the CKC handed back to the system. The key address in the playlist is
+/// `skd://<videoId>`.
 final class FairPlayKeys: NSObject, AVContentKeySessionDelegate {
     /// A licence that could not be had: the HTTP status (0 when the network failed), for the player's error mapping.
     struct Failure {
@@ -100,15 +100,25 @@ final class FairPlayKeys: NSObject, AVContentKeySessionDelegate {
                                                           userInfo: [NSLocalizedDescriptionKey: failure.detail]))
     }
 
-    /// The certificate, fetched once per address and kept for the process.
     private func certificate(_ done: @escaping (Data?) -> Void) {
+        Self.certificate(url: certificateUrl, userAgent: userAgent, done)
+    }
+
+    /// The certificate, fetched once per address and kept for the process (downloads use it too).
+    static func certificate(url certificateUrl: URL, userAgent: String) async -> Data? {
+        await withCheckedContinuation { continuation in
+            certificate(url: certificateUrl, userAgent: userAgent) { continuation.resume(returning: $0) }
+        }
+    }
+
+    static func certificate(url certificateUrl: URL, userAgent: String, _ done: @escaping (Data?) -> Void) {
         Self.certificateLock.lock()
         let cached = Self.certificates[certificateUrl]
         Self.certificateLock.unlock()
         if let cached { done(cached); return }
         var request = URLRequest(url: certificateUrl, timeoutInterval: 15)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: request) { [certificateUrl] data, response, _ in
+        URLSession.shared.dataTask(with: request) { data, response, _ in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard status == 200, let data, !data.isEmpty else { done(nil); return }
             Self.certificateLock.lock()
