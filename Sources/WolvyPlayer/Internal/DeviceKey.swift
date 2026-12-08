@@ -117,8 +117,11 @@ enum DeviceKeychain {
     static func blobIsInvalid(_ error: Error) -> Bool {
         if let e = error as? CryptoKitError {
             switch e {
-            case .incorrectKeySize, .incorrectParameterSize, .invalidParameter: return true
-            default: return false
+            case .incorrectKeySize, .incorrectParameterSize: return true
+            default:
+                // .invalidParameter exists from iOS 16; the package supports iOS 15.
+                if #available(iOS 16.0, *), case .invalidParameter = e { return true }
+                return false
             }
         }
         let ns = error as NSError

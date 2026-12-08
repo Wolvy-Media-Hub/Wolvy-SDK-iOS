@@ -464,7 +464,9 @@ final class DeviceKeyTests: XCTestCase {
         XCTAssertEqual(opened(NSError(domain: TKErrorDomain, code: TKError.Code.objectNotFound.rawValue)), "invalid")
         XCTAssertEqual(opened(TKError(.badParameter)), "invalid")
         XCTAssertEqual(opened(CryptoKitError.incorrectParameterSize), "invalid")
-        XCTAssertEqual(opened(CryptoKitError.invalidParameter), "invalid")
+        if #available(iOS 16.0, *) {
+            XCTAssertEqual(opened(CryptoKitError.invalidParameter), "invalid")
+        }
         // A failure that may pass: the key is kept, and the app plays unproven this time.
         XCTAssertEqual(opened(TKError(.communicationError)), "unavailable")
         XCTAssertEqual(opened(TKError(.tokenNotFound)), "unavailable")
