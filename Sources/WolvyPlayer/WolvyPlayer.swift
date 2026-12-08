@@ -16,7 +16,7 @@ import UIKit
 @MainActor
 public final class WolvyPlayer: NSObject {
     /// This SDK's version, sent to Wolvy as `X-Wolvy-SDK: wolvy-ios/<version>`.
-    public nonisolated static let sdkVersion = "0.2.0"
+    public nonisolated static let sdkVersion = "0.3.0"
 
     let avPlayer = AVPlayer()
     private let source: WolvyPlaybackSource
@@ -50,6 +50,14 @@ public final class WolvyPlayer: NSObject {
     private var timeControlObservation: NSKeyValueObservation?
     private var ticker: Timer?
     private var playingSent: Bool?
+    /// A downloaded copy being played (``WolvyDownloads``), its key session (a new one per play),
+    /// and the play being recorded for Wolvy's analytics.
+    private var local: WolvyDownloads.LocalCopy?
+    private var localKeys: OfflinePlayKeys?
+    private var localPlayId: String?
+    private var localPlaySavedAt: TimeInterval = 0
+    private var localRenewTried = false
+    private var localRecovering = false
 
     /// - Parameter source: where playback data comes from; by default `app_render_video` with this app's bundle id.
     public init(source: WolvyPlaybackSource = WolvyAppRenderVideoSource()) {
@@ -83,8 +91,15 @@ public final class WolvyPlayer: NSObject {
     // MARK: - Loading
 
     /// Loads `video` (and stops whatever was playing). Playback starts when the video is ready, if `autoplay`.
-    public func load(_ video: WolvyVideo, autoplay: Bool = true) throws {
+    ///
+    /// - Parameter preferDownload: when the video is downloaded (``WolvyDownloads``), play the
+    ///   copy on the phone, online or not; false streams it.
+    public func load(_ video: WolvyVideo, autoplay: Bool = true, preferDownload: Bool = true) throws {
         if released { throw Self.destroyed }
+        closeLocalPlay()
+        local = nil
+        localRenewTried = false
+        localRecovering = false
         self.video = video
         data = nil
         fatal = nil
@@ -101,10 +116,103 @@ public final class WolvyPlayer: NSObject {
         tearDownItem()
         generation += 1
         let gen = generation
+        guard preferDownload, WolvyDownloads.used else { stream(gen); return }
+        Task { [weak self] in
+            let found = await WolvyDownloads.shared.openLocal(video)
+            guard let self, !self.released, gen == self.generation else { return }
+            switch found {
+            case let .play(copy)?:
+                NSLog("[WolvyPlayer] %@: playing the downloaded copy (%dp)", copy.videoId, copy.height)
+                self.local = copy
+                self.data = copy.data
+                self.prepareLocal(start: 0)
+            case let .failed(error)?:
+                self.fail(error)
+            case nil:
+                self.stream(gen)
+            }
+        }
+    }
+
+    private func stream(_ gen: Int) {
         fetch(gen, sessionId: nil) { [weak self] d in
             self?.data = d
             self?.prepare(start: 0)
         }
+    }
+
+    /// Plays the downloaded copy: the stored key, through a key session of its own.
+    private func prepareLocal(start: Double) {
+        guard let local else { return }
+        configureAudioSession()
+        tearDownItem()
+        licenceFailure = nil
+        localRecovering = false
+        let asset = AVURLAsset(url: local.media)
+        let keys = OfflinePlayKeys(keyFile: local.keyFile)
+        keys.attach(asset)
+        localKeys = keys
+        // One quality was downloaded: no ceiling, which could send AVPlayer to the network.
+        let item = AVPlayerItem(asset: asset)
+        observe(item)
+        avPlayer.replaceCurrentItem(with: item)
+        if start > 0 {
+            avPlayer.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        applyVolume()
+        if wantPlay { avPlayer.rate = rate }
+        if local.height > 0 {
+            heights = [local.height]
+            emitQuality()
+        }
+        startTicker()
+    }
+
+    /// The downloaded copy's key has ended: renewed when the phone is online (once per load),
+    /// otherwise `download_expired`.
+    private func onLocalExpired() {
+        guard let video, !localRecovering else { return }
+        guard !localRenewTried else {
+            fail(WolvyDownloads.expiredError)
+            return
+        }
+        localRenewTried = true
+        localRecovering = true
+        let position = currentTime
+        let gen = generation
+        Task { [weak self] in
+            let result = await WolvyDownloads.shared.afterLocalLicenceError(video)
+            guard let self, !self.released, gen == self.generation else { return }
+            self.localRecovering = false
+            switch result {
+            case let .play(copy):
+                self.local = copy
+                self.data = copy.data
+                self.prepareLocal(start: position)
+            case let .failed(error):
+                self.fail(error)
+            }
+        }
+    }
+
+    /// Records the play of a downloaded copy for Wolvy's analytics, saved every 15 s.
+    private func trackLocalPlay(playing: Bool, position: Double) {
+        guard let local else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if playing, localPlayId == nil {
+            localPlayId = WolvyDownloads.shared.playStarted(local.videoId)
+            localPlaySavedAt = now
+        }
+        guard let id = localPlayId, now - localPlaySavedAt >= 15 else { return }
+        localPlaySavedAt = now
+        WolvyDownloads.shared.playProgress(local.videoId, playId: id, seconds: progress.seconds, position: Int(position), ended: false)
+    }
+
+    /// The play of a downloaded copy ends: its report goes when the phone is online.
+    private func closeLocalPlay() {
+        guard let local, let id = localPlayId else { return }
+        localPlayId = nil
+        WolvyDownloads.shared.playProgress(local.videoId, playId: id, seconds: progress.seconds, position: Int(currentTime), ended: true)
     }
 
     /// After an error: try again from where playback stopped.
@@ -168,6 +276,10 @@ public final class WolvyPlayer: NSObject {
     private func reload() {
         let position = currentTime
         recovery.onReload(position: position)
+        if local != nil {
+            prepareLocal(start: position)
+            return
+        }
         fetch(generation, sessionId: data?.sessionId) { [weak self] d in
             self?.data = d
             self?.prepare(start: position)
@@ -181,6 +293,8 @@ public final class WolvyPlayer: NSObject {
         itemNotes = []
         avPlayer.replaceCurrentItem(with: nil)
         keys = nil
+        localKeys?.expire()
+        localKeys = nil
     }
 
     /// A video player's audio should play with the silent switch on; an app that set its own category keeps it.
@@ -253,6 +367,7 @@ public final class WolvyPlayer: NSObject {
     private func onEnded() {
         wantPlay = false
         emitProgress(force: true)
+        closeLocalPlay()
         emit { $0.onEnded() }
     }
 
@@ -263,6 +378,14 @@ public final class WolvyPlayer: NSObject {
         let detail = error.map(Scrub.summary) ?? "unknown"
         guard data != nil else {
             fail(WolvyError(.failed, "Playback failed.", reason: "playback_failed", detail: detail))
+            return
+        }
+        if local != nil {
+            if OfflineRules.isExpiredKey(error) { onLocalExpired(); return }
+            switch recovery.onError() {
+            case .reload: reload()
+            case .fail: fail(WolvyError(.playbackError, "This download could not be played.", reason: "playback_failed", detail: detail))
+            }
             return
         }
         let licence = licenceFailure
@@ -347,6 +470,7 @@ public final class WolvyPlayer: NSObject {
         let playing = avPlayer.timeControlStatus == .playing
         progress.tick(position: t, duration: d, playing: playing)
         recovery.onPosition(t)
+        if local != nil { trackLocalPlay(playing: playing, position: t) }
         if playing { emit { $0.onTimeUpdate(t, duration: d) } }
         emitProgress(force: false)
         updateCue(t)
@@ -455,7 +579,7 @@ public final class WolvyPlayer: NSObject {
             throw WolvyError(.invalidArgument, "\(height) is not one of \(heights).")
         }
         selectedHeight = height
-        avPlayer.currentItem?.preferredMaximumResolution = Self.ceiling(height)
+        if local == nil { avPlayer.currentItem?.preferredMaximumResolution = Self.ceiling(height) }
         emitQuality()
     }
 
@@ -475,6 +599,13 @@ public final class WolvyPlayer: NSObject {
         }
         clearCaptions()
         captionLanguage = language
+        if let local {
+            // A downloaded copy's captions were saved with it.
+            let file = WolvyDownloads.captionFile(local.videoId, language: language)
+            cues = VttParser.parse((try? String(contentsOf: file, encoding: .utf8)) ?? "")
+            emit { $0.onCaptionsChange(language) }
+            return
+        }
         let url = data.captionUrl(video, language: language)
         let gen = generation
         let agent = userAgent
@@ -549,6 +680,7 @@ public final class WolvyPlayer: NSObject {
     /// Stops and frees the player. Every call after this throws `destroyed`.
     public func release() {
         guard !released else { return }
+        closeLocalPlay()
         released = true
         generation += 1
         ticker?.invalidate()

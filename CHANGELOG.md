@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- **Offline downloads.** `WolvyDownloads.shared.download(video, maxHeight:)` downloads one quality (720p by default) with its audio and captions in a background `AVAssetDownloadURLSession`, and `player.load(video)` plays it with or without a connection (`preferDownload: false` streams). The licence is a persistable FairPlay key fetched before any media, so a refusal costs no bandwidth.
+- Wolvy decides who may download: offline on for the account (Multi-DRM plans), `allow_download` in the viewer token, a proven app (app protection), and a device limit per viewer. The app sends this install's id (`X-Wolvy-Device`).
+- Licences count from the download and FairPlay enforces the end. The SDK renews one past half its life when the phone is online (one licence), with a token that allows downloads; `tokenProvider` gives a fresh one. Each play of a downloaded video uses a new key session, so the end date is checked every time.
+- Plays of downloaded videos are kept on the phone and sent signed to `app_offline_sync` when online, with deletions; the answer tells the phone of revoked downloads, whose files are then deleted.
+- `pause`, `resume`, `remove`, `removeAll`, `list`, `get`, `sync`, `WolvyDownloadListener`, and `handleEventsForBackgroundURLSession` for the app delegate. New reasons: `offline_not_allowed`, `download_not_allowed`, `device_limit`, `download_not_supported`, `download_revoked`, `download_expired`, `download_missing`, `storage_full`.
+- `WolvyPlaybackData.title`.
+
 ## 0.2.0
 
 - **App protection.** When the account sets up protection for the app (dashboard: Settings → Protection → Allowed apps → Protection: the Apple team id), the app proves it is genuine before playback with Apple's App Attest. The first time on an install it attests a new key; later times it sends an assertion with that key, kept in the Keychain. Wolvy checks Apple's proof against the team ids listed (App Store builds only, unless the app allows test builds) and answers a 6-hour app key. The SDK signs `app_render_video` and every FairPlay licence request with it, and Wolvy treats the app like Wolvy Player.
