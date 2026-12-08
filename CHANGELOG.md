@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.3.0
+## 1.0.0
 
+- **The first stable release.** From here the public API follows semantic versioning: nothing breaks before 2.0.0.
 - **Offline downloads.** `WolvyDownloads.shared.download(video, maxHeight:)` downloads one quality (720p by default) with its audio and captions in a background `AVAssetDownloadURLSession`, and `player.load(video)` plays it with or without a connection (`preferDownload: false` streams). The licence is a persistable FairPlay key fetched before any media, so a refusal costs no bandwidth.
 - Wolvy decides who may download: offline on for the account (Multi-DRM plans), `allow_download` in the viewer token, a proven app (app protection), and a device limit per viewer. The app sends this install's id (`X-Wolvy-Device`).
 - Licences count from the download and FairPlay enforces the end. The SDK renews it while the phone is online, with a token that allows downloads; `tokenProvider` gives a fresh one. Each play of a downloaded video uses a new key session, so the end date is checked every time.

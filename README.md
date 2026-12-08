@@ -1,6 +1,6 @@
 # Wolvy iOS SDK
 
-**0.1.0**, through Swift Package Manager. The [Flutter](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-Flutter) and [React Native](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-React-Native) SDKs use it on iOS.
+**1.0.0**, through Swift Package Manager. The [Flutter](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-Flutter) and [React Native](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-React-Native) SDKs use it on iOS.
 
 Plays Wolvy's DRM-protected video (HLS and FairPlay, through AVPlayer) in your own iPhone or iPad app, with the viewer watermark and the account's look, and with the same methods and events as Wolvy's web Player API and the Android SDK.
 
@@ -13,7 +13,7 @@ Plays Wolvy's DRM-protected video (HLS and FairPlay, through AVPlayer) in your o
 Xcode → File → Add Package Dependencies → `https://github.com/Wolvy-Media-Hub/Wolvy-SDK-iOS`, product **WolvyPlayer**. Or in `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/Wolvy-Media-Hub/Wolvy-SDK-iOS", from: "0.1.0")
+.package(url: "https://github.com/Wolvy-Media-Hub/Wolvy-SDK-iOS", from: "1.0.0")
 ```
 
 ## Use
