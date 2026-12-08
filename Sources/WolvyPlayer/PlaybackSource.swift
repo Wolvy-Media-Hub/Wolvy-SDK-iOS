@@ -12,7 +12,7 @@ public protocol WolvyPlaybackSource: Sendable {
 }
 
 /// The SDK's own source: `POST {apiBase}/app_render_video` as an iOS app, with the app's bundle id.
-/// The bundle id must be on the account's Allowed apps (Settings → Protection, platform iOS).
+/// The bundle id must be on the account's Allowed apps (Settings → Apps, platform iOS).
 ///
 /// With `appProtection` (the default), it also proves the app is genuine when the account has set
 /// up app protection for it (the dashboard's Protection panel: the Apple team id), with Apple's
