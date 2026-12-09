@@ -664,6 +664,51 @@ final class DownloadViewerTests: XCTestCase {
     }
 
     @MainActor
+    func testAnEndedDownloadThatIsNotRenewedStreamsWhileOnline() async throws {
+        let id = "test-ended-stream"
+        try await withStore(id) { downloads in
+            let before = downloads.source
+            let media = WolvyDownloads.mediaUrl("Library/\(id).movpkg")
+            defer {
+                downloads.source = before
+                downloads.networkOverride = nil
+                try? FileManager.default.removeItem(at: media)
+            }
+            downloads.source = stubbedSource()
+            let sent = stub(403, ["status": "error", "code": "download_not_allowed"])
+            var r = record(id, downloadId: 30) // complete, its kept token allows nothing
+            r.location = "Library/\(id).movpkg"
+            r.expiresAt = 1000                 // the licence has ended
+            downloads.store.put(r)
+            try touch(media)
+            try touch(WolvyDownloads.keyFile(id))
+            let streaming = try WolvyVideo(videoId: id, accountId: 33, viewerToken: token(payload: #"{"vid":"student-1","exp":4102444800}"#))
+
+            // Online with a streaming token only: no renewal can be asked for, so it streams.
+            downloads.networkOverride = true
+            let noToken = await downloads.openLocal(streaming)
+            guard case .stream? = noToken else { return XCTFail("\(String(describing: noToken))") }
+            XCTAssertTrue(sent.value.isEmpty)
+            // Online, and Wolvy refuses the renewal: it streams.
+            let refused = await downloads.openLocal(try WolvyVideo(videoId: id, accountId: 33, viewerToken: mine))
+            guard case .stream? = refused else { return XCTFail("\(String(describing: refused))") }
+            XCTAssertEqual(sent.value.count, 1)
+            // The same when FairPlay refuses the stored key while it plays.
+            let whilePlaying = await downloads.afterLocalLicenceError(streaming)
+            guard case .stream = whilePlaying else { return XCTFail("\(String(describing: whilePlaying))") }
+            XCTAssertEqual(downloads.store.get(id)?.isActive, true) // kept for when it can be renewed
+
+            // Offline: the stored key is tried, then "connect to the internet".
+            downloads.networkOverride = false
+            let offline = await downloads.openLocal(streaming)
+            guard case .play? = offline else { return XCTFail("\(String(describing: offline))") }
+            let ended = await downloads.afterLocalLicenceError(streaming)
+            guard case let .failed(error) = ended else { return XCTFail("\(String(describing: ended))") }
+            XCTAssertEqual(error.reason, "download_expired")
+        }
+    }
+
+    @MainActor
     func testARestartUnderWayIsNotStartedTwice() async throws {
         let id = "test-restart-twice"
         try await withStore(id) { downloads in
@@ -869,7 +914,7 @@ final class DownloadViewerTests: XCTestCase {
             downloads.tokenProvider = { _ in asked.value += 1; return other }
             downloads.store.put(record(id, downloadId: 8, done: false, kept: mine))
             let renewal = await downloads.renew(id, hint: nil, force: true)
-            XCTAssertEqual(renewal, .failed)
+            XCTAssertEqual(renewal, .refused)
             XCTAssertEqual(asked.value, 1)
             XCTAssertEqual(sent.value.count, 1) // their token was not sent
             XCTAssertTrue(sent.value.first?.contains("purpose=renew&download_id=8") == true)

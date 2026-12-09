@@ -103,7 +103,8 @@ public final class WolvyPlayer: NSObject {
     ///
     /// - Parameter preferDownload: when the video is downloaded (``WolvyDownloads``) by the same
     ///   viewer (the `vid` of `video`'s token is the viewer the download was made for), play the
-    ///   copy on the phone, online or not; false streams it. Another viewer's token streams.
+    ///   copy on the phone, online or not; false streams it. Another viewer's token streams, and so
+    ///   does a copy whose licence ended and can't be renewed while the phone is online.
     public func load(_ video: WolvyVideo, autoplay: Bool = true, preferDownload: Bool = true) throws {
         if released { throw Self.destroyed }
         closeLocalPlay()
@@ -139,7 +140,7 @@ public final class WolvyPlayer: NSObject {
                 self.prepareLocal(start: 0)
             case let .failed(error)?:
                 self.fail(error)
-            case nil:
+            case .stream?, nil:
                 self.stream(gen)
             }
         }
@@ -203,7 +204,24 @@ public final class WolvyPlayer: NSObject {
                 self.prepareLocal(start: position)
             case let .failed(error):
                 self.fail(error)
+            case .stream:
+                self.streamInstead(at: position)
             }
+        }
+    }
+
+    /// The downloaded copy's licence ended while it played and can't be renewed now, but the phone
+    /// is online: the video streams from where it was, with the token it was loaded with.
+    private func streamInstead(at position: Double) {
+        closeLocalPlay()
+        local = nil
+        heights = []
+        selectedHeight = nil
+        reloading = true
+        fetch(generation, sessionId: nil) { [weak self] d in
+            guard let self, self.fatal == nil else { return }
+            self.data = d
+            self.prepare(start: position)
         }
     }
 

@@ -101,6 +101,8 @@ public final class WolvyDownloads: NSObject {
     let started = StartGate()
     private var listeners: [WeakDownloadListener] = []
     private let monitor = NWPathMonitor()
+    /// Tests set it; nil reads the network.
+    var networkOverride: Bool?
     private var wasOnline = false
     private var lastMaintenance = -TimeInterval.infinity
     private var upkeep = Upkeep()
@@ -590,7 +592,8 @@ public final class WolvyDownloads: NSObject {
 
     // MARK: - Renewal
 
-    enum Renewal { case renewed, notDue, noToken, revoked, failed }
+    /// `failed`: the network, or Wolvy busy; `refused`: Wolvy refused it for another reason.
+    enum Renewal { case renewed, notDue, noToken, revoked, failed, refused }
 
     /// Renews the licence of `videoId` if more than half of it is used (or `force`): a fresh key
     /// with no new download. `hint` is a viewer token to
@@ -632,7 +635,7 @@ public final class WolvyDownloads: NSObject {
                 return .revoked
             }
             NSLog("[WolvyPlayer] download %@: not renewed now (%@)", videoId, e.reason ?? "?")
-            return .failed
+            return e.code == .networkError ? .failed : .refused
         }
     }
 
@@ -686,7 +689,7 @@ public final class WolvyDownloads: NSObject {
 
     // MARK: - The report: plays and deletions
 
-    private func online() -> Bool { monitor.currentPath.status == .satisfied }
+    private func online() -> Bool { networkOverride ?? (monitor.currentPath.status == .satisfied) }
 
     private func onNetwork(_ online: Bool) {
         defer { wasOnline = online }
@@ -861,13 +864,17 @@ public final class WolvyDownloads: NSObject {
     enum Local {
         case play(LocalCopy)
         case failed(WolvyError)
+        /// The copy's licence has ended and can't be renewed now, but the phone is online: the
+        /// video streams with `video`'s token (and fails with streaming's error if that is refused too).
+        case stream
     }
 
     /// The downloaded copy of `video`, or nil to stream. Only for the viewer it was downloaded
     /// for: `video`'s token must name that viewer (``sameViewer(_:_:)``). An ended licence is
     /// renewed first when the phone is online; one past half its life is renewed in the
-    /// background. The stored key has the last word: when the clock says ended but the phone is
-    /// offline, it is tried anyway.
+    /// background. An ended one that is not renewed while online (no token that allows downloads,
+    /// or Wolvy refused) streams instead. The stored key has the last word: when the clock says
+    /// ended but the phone is offline, it is tried anyway.
     func openLocal(_ video: WolvyVideo, assumeEnded: Bool = false) async -> Local? {
         guard let r = store.get(video.videoId), r.accountId == video.accountId, r.isActive, r.done,
               let location = r.location, Self.sameViewer(r, video) else { return nil }
@@ -886,11 +893,13 @@ public final class WolvyDownloads: NSObject {
             if assumeEnded, r.expiresAt > Self.now(), let marked = store.update(r, { $0.expiresAt = Self.now() }) {
                 emitState(snapshot(marked))
             }
-            let result: Renewal = online() ? await renew(r.videoId, hint: video.viewerToken, force: true) : .failed
+            let isOnline = online()
+            let result: Renewal = isOnline ? await renew(r.videoId, hint: video.viewerToken, force: true) : .failed
             if result == .revoked {
                 let reason = store.get(r.videoId)?.reason ?? "download_revoked"
                 return .failed(WolvyError(.playbackError, "This download was removed.", reason: reason))
             }
+            if isOnline, result == .noToken || result == .refused { return .stream }
             if result != .renewed && assumeEnded { return .failed(Self.expiredError) }
         } else if OfflineRules.renewDue(licensedAt: r.licensedAt, seconds: r.seconds, now: Self.now()) {
             let hint = video.viewerToken
