@@ -380,7 +380,7 @@ public final class WolvyDownloads: NSObject {
             // and captions' places are the video's: only the prepare that holds the video writes them.
             guard preparing.owns(id, mark) else {
                 // remove() was called while it was being prepared (and maybe a new download of the
-                // video began): leave the video's files alone, and tell Wolvy the row it opened is gone.
+                // video began): leave the video's files alone, and tell Wolvy the download it opened is gone.
                 store.put(failedRow(video, asked))
                 maintain(force: true)
                 return
@@ -404,7 +404,7 @@ public final class WolvyDownloads: NSObject {
         } catch {
             let failure = toError(error)
             NSLog("[WolvyPlayer] download %@: %@", id, failure.description)
-            // Wolvy holds a slot for the row it opened: tell it the download is gone.
+            // Wolvy counts the download it opened against the viewer's devices: tell it the download is gone.
             if let a = granted {
                 store.put(failedRow(video, a))
                 maintain(force: true)
@@ -419,7 +419,7 @@ public final class WolvyDownloads: NSObject {
         }
     }
 
-    /// A deleted record for a row Wolvy opened but the phone never used: its report frees the slot.
+    /// A deleted record for a download Wolvy opened but the phone never used: its report frees the viewer's device.
     private func failedRow(_ video: WolvyVideo, _ a: Asked) -> OfflineRecord {
         OfflineRecord(videoId: video.videoId, accountId: video.accountId, viewerToken: a.video.viewerToken,
                       downloadId: a.grant.downloadId, reportKey: a.grant.reportKey, seconds: 0, licensedAt: 0, expiresAt: 0,
@@ -544,7 +544,7 @@ public final class WolvyDownloads: NSObject {
     }
 
     /// A failed or lost download starts over: the CDN token is in the playlist's path, so a fresh
-    /// one (`download` with the row: the licence keeps its end) and a new task from the start. A
+    /// one (`download` with the record: the licence keeps its end) and a new task from the start. A
     /// key that went missing is fetched again first, so the copy plays when it is done.
     private func restart(_ r: OfflineRecord, hint: String?) {
         Task { await restartNow(r, hint: hint) }
