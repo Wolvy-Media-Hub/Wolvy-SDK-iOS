@@ -705,6 +705,12 @@ final class DownloadViewerTests: XCTestCase {
             let ended = await downloads.afterLocalLicenceError(streaming)
             guard case let .failed(error) = ended else { return XCTFail("\(String(describing: ended))") }
             XCTAssertEqual(error.reason, "download_expired")
+
+            // Online, and Wolvy answers that the download was revoked: it streams too.
+            downloads.networkOverride = true
+            _ = stub(403, ["status": "error", "code": "download_revoked"])
+            let revoked = await downloads.openLocal(try WolvyVideo(videoId: id, accountId: 33, viewerToken: mine))
+            guard case .stream? = revoked else { return XCTFail("\(String(describing: revoked))") }
         }
     }
 

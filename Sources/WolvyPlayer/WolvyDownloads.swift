@@ -896,11 +896,9 @@ public final class WolvyDownloads: NSObject {
             }
             let isOnline = online()
             let result: Renewal = isOnline ? await renew(r.videoId, hint: video.viewerToken, force: true) : .failed
-            if result == .revoked {
-                let reason = store.get(r.videoId)?.reason ?? "download_revoked"
-                return .failed(WolvyError(.playbackError, "This download was removed.", reason: reason))
-            }
-            if isOnline, result == .noToken || result == .refused { return .stream }
+            // Wolvy would not renew it (no token that allows downloads, refused, or the download was
+            // revoked): online, the video streams with the token passed to `load`, as on Android.
+            if isOnline, result == .noToken || result == .refused || result == .revoked { return .stream }
             if result != .renewed && assumeEnded { return .failed(Self.expiredError) }
         } else if OfflineRules.renewDue(licensedAt: r.licensedAt, seconds: r.seconds, now: Self.now()) {
             let hint = video.viewerToken
