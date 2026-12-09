@@ -688,6 +688,25 @@ final class DownloadViewerTests: XCTestCase {
         }
     }
 
+    func testManyRemovesMakeOneReport() {
+        var upkeep = Upkeep()
+        // removeAll() of five downloads: the first remove starts a maintenance, the others join it.
+        XCTAssertTrue(upkeep.request())
+        for _ in 0 ..< 4 { XCTAssertFalse(upkeep.request()) }
+        upkeep.begin()
+        XCTAssertFalse(upkeep.end())
+        XCTAssertEqual(upkeep.state, .idle)
+        // Calls while one runs: one more after it, then none.
+        XCTAssertTrue(upkeep.request())
+        upkeep.begin()
+        XCTAssertFalse(upkeep.request())
+        XCTAssertFalse(upkeep.request())
+        XCTAssertTrue(upkeep.end())
+        upkeep.begin()
+        XCTAssertFalse(upkeep.end())
+        XCTAssertTrue(upkeep.request())
+    }
+
     @MainActor
     func testCallsThatContinueADownloadWaitForTheSessionsTasks() {
         let gate = StartGate()

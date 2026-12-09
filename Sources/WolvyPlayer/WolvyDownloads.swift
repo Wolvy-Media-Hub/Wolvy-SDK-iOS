@@ -103,6 +103,7 @@ public final class WolvyDownloads: NSObject {
     private let monitor = NWPathMonitor()
     private var wasOnline = false
     private var lastMaintenance = -TimeInterval.infinity
+    private var upkeep = Upkeep()
     private var backgroundCompletion: (() -> Void)?
     private let userAgent: String
 
@@ -696,7 +697,13 @@ public final class WolvyDownloads: NSObject {
         let t = ProcessInfo.processInfo.systemUptime
         if !force && t - lastMaintenance < Self.maintenanceGap { return }
         lastMaintenance = t
-        Task { await maintainNow() }
+        guard upkeep.request() else { return }
+        Task {
+            repeat {
+                upkeep.begin()
+                await maintainNow()
+            } while upkeep.end()
+        }
     }
 
     private func maintainNow() async {
@@ -1112,6 +1119,37 @@ private struct OfflineAskSource: WolvyPlaybackSource {
 
     func fetch(video: WolvyVideo, sessionId: String?) async throws -> WolvyPlaybackData {
         try await base.fetchOffline(video: video, ask: ask)
+    }
+}
+
+/// One maintenance (the report, then the renewals) at a time. A call while one waits to start
+/// joins it, and a call while one runs asks for one more after it: many calls at once
+/// (``WolvyDownloads/removeAll()``) make one report, not one each.
+struct Upkeep {
+    enum State { case idle, waiting, running, runningThenAgain }
+    private(set) var state = State.idle
+
+    /// A maintenance is wanted. True when the caller must start one.
+    mutating func request() -> Bool {
+        switch state {
+        case .idle:
+            state = .waiting
+            return true
+        case .running:
+            state = .runningThenAgain
+            return false
+        case .waiting, .runningThenAgain:
+            return false
+        }
+    }
+
+    mutating func begin() { state = .running }
+
+    /// The maintenance ended. True when another is wanted.
+    mutating func end() -> Bool {
+        let again = state == .runningThenAgain
+        state = again ? .waiting : .idle
+        return again
     }
 }
 
