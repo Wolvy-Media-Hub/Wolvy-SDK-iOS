@@ -296,6 +296,52 @@ final class OfflineStoreTests: XCTestCase {
     }
 }
 
+/// Each play of a downloaded copy counts its own seconds, and is saved as it goes.
+final class OfflinePlayRecorderTests: XCTestCase {
+    @MainActor
+    func testEachPlayCountsItsOwnSecondsFromItsStart() {
+        let started = Box<[String]>([])
+        let saved = Box<[(id: String, seconds: Int, position: Int, ended: Bool)]>([])
+        let recorder = OfflinePlayRecorder(start: { video in started.value.append(video); return "p\(started.value.count)" },
+                                           save: { _, id, seconds, position, ended in saved.value.append((id, seconds, position, ended)) })
+        var now = 100.0
+        func play(from: Double, to: Double) {
+            var t = from
+            while t < to {
+                recorder.tick(videoId: "v", playing: true, position: t, duration: 600, now: now)
+                t += 0.25
+                now += 0.25
+            }
+        }
+        // Nothing starts while the copy is loaded but not playing.
+        recorder.tick(videoId: "v", playing: false, position: 0, duration: 600, now: now)
+        XCTAssertTrue(started.value.isEmpty)
+
+        // 600 s watched to the end, then a replay of the first 20 s: a new play of 20 s, not 600.
+        play(from: 0, to: 600)
+        recorder.close(position: 600)
+        play(from: 0, to: 20)
+        recorder.close(position: 20)
+        recorder.close(position: 20) // nothing open any more
+        XCTAssertEqual(started.value, ["v", "v"])
+        let closed = saved.value.filter(\.ended)
+        XCTAssertEqual(closed.map(\.id), ["p1", "p2"])
+        XCTAssertEqual(closed.map(\.seconds), [600, 20])
+
+        // Saved every 15 s while it plays, and when the app goes to the background (left open).
+        let first = saved.value.filter { $0.id == "p1" && !$0.ended }
+        XCTAssertEqual(first.first?.seconds, 16) // seconds 0 to 15
+        XCTAssertEqual(first.count, 39)
+        play(from: 100, to: 105)
+        recorder.saveNow(position: 105)
+        XCTAssertEqual(saved.value.last?.id, "p3")
+        XCTAssertEqual(saved.value.last?.ended, false)
+        XCTAssertEqual(saved.value.last?.seconds, 5)
+        play(from: 105, to: 106)
+        XCTAssertEqual(started.value.count, 3) // the same play goes on
+    }
+}
+
 /// The downloaded copy, the background session and the token providers.
 final class DownloadsTests: XCTestCase {
     private let meta = #"{"server_id":"25001","viewer_id":"student-1"}"#

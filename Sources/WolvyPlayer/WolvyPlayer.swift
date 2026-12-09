@@ -53,11 +53,10 @@ public final class WolvyPlayer: NSObject {
     private var ticker: Timer?
     private var playingSent: Bool?
     /// A downloaded copy being played (``WolvyDownloads``), its key session (a new one per play),
-    /// and the play being recorded for Wolvy's analytics.
+    /// and its plays, recorded for Wolvy's analytics.
     private var local: WolvyDownloads.LocalCopy?
     private var localKeys: OfflinePlayKeys?
-    private var localPlayId: String?
-    private var localPlaySavedAt: TimeInterval = 0
+    private let localPlays = OfflinePlayRecorder()
     private var localRenewTried = false
     private var localRecovering = false
 
@@ -81,6 +80,11 @@ public final class WolvyPlayer: NSObject {
         playerNotes.append(center.addObserver(forName: UIScreen.capturedDidChangeNotification, object: nil, queue: .main) { [weak self] note in
             let captured = (note.object as? UIScreen)?.isCaptured ?? false
             Task { @MainActor in self?.emit { $0.onScreenCaptureChange(captured) } }
+        })
+        // iOS may end the app while it is in the background: the play of a downloaded copy is saved
+        // now, not up to 15 s ago.
+        playerNotes.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveLocalPlay() }
         })
     }
 
@@ -199,24 +203,14 @@ public final class WolvyPlayer: NSObject {
         }
     }
 
-    /// Records the play of a downloaded copy for Wolvy's analytics, saved every 15 s.
-    private func trackLocalPlay(playing: Bool, position: Double) {
-        guard let local else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        if playing, localPlayId == nil {
-            localPlayId = WolvyDownloads.shared.playStarted(local.videoId)
-            localPlaySavedAt = now
-        }
-        guard let id = localPlayId, now - localPlaySavedAt >= 15 else { return }
-        localPlaySavedAt = now
-        WolvyDownloads.shared.playProgress(local.videoId, playId: id, seconds: progress.seconds, position: Int(position), ended: false)
-    }
-
     /// The play of a downloaded copy ends: its report goes when the phone is online.
     private func closeLocalPlay() {
-        guard let local, let id = localPlayId else { return }
-        localPlayId = nil
-        WolvyDownloads.shared.playProgress(local.videoId, playId: id, seconds: progress.seconds, position: Int(currentTime), ended: true)
+        localPlays.close(position: currentTime)
+    }
+
+    /// The app goes to the background: the play of a downloaded copy is saved, and stays open.
+    private func saveLocalPlay() {
+        localPlays.saveNow(position: currentTime)
     }
 
     /// After an error: try again from where playback stopped.
@@ -493,7 +487,7 @@ public final class WolvyPlayer: NSObject {
         let playing = avPlayer.timeControlStatus == .playing
         progress.tick(position: t, duration: d, playing: playing)
         recovery.onPosition(t)
-        if local != nil { trackLocalPlay(playing: playing, position: t) }
+        if let local { localPlays.tick(videoId: local.videoId, playing: playing, position: t, duration: d, now: ProcessInfo.processInfo.systemUptime) }
         if playing { emit { $0.onTimeUpdate(t, duration: d) } }
         emitProgress(force: false)
         updateCue(t)
@@ -748,4 +742,56 @@ extension WolvyPlayer: CustomReflectable {
 private final class WeakListener {
     weak var value: WolvyPlayerListener?
     init(_ value: WolvyPlayerListener) { self.value = value }
+}
+
+/// Records the plays of a downloaded copy for Wolvy's analytics. A play starts when playback does
+/// and ends at the video's end, a new load or release (or, when the app was closed while it
+/// played, at the downloads' next start). Its seconds are those watched in it, each counted once
+/// from its own start: a replay after the end is a new play with its own count. It is saved every
+/// 15 s and when the app goes to the background.
+@MainActor
+final class OfflinePlayRecorder {
+    typealias Start = @MainActor (_ videoId: String) -> String
+    typealias Save = @MainActor (_ videoId: String, _ playId: String, _ seconds: Int, _ position: Int, _ ended: Bool) -> Void
+
+    static let saveEvery: TimeInterval = 15
+
+    private let start: Start
+    private let save: Save
+    private var play: (videoId: String, id: String)?
+    private let seconds = ProgressTracker()
+    private var savedAt: TimeInterval = 0
+
+    init(start: @escaping Start = { WolvyDownloads.shared.playStarted($0) },
+         save: @escaping Save = { WolvyDownloads.shared.playProgress($0, playId: $1, seconds: $2, position: $3, ended: $4) }) {
+        self.start = start
+        self.save = save
+    }
+
+    /// About 4 times a second while a downloaded copy is loaded. `now` in seconds.
+    func tick(videoId: String, playing: Bool, position: Double, duration: Double, now: TimeInterval) {
+        if playing, play == nil {
+            play = (videoId, start(videoId))
+            seconds.reset()
+            savedAt = now
+        }
+        guard let play else { return }
+        seconds.tick(position: position, duration: duration, playing: playing)
+        guard now - savedAt >= Self.saveEvery else { return }
+        savedAt = now
+        save(play.videoId, play.id, seconds.seconds, Int(position), false)
+    }
+
+    /// Saves the play as it is now and leaves it open.
+    func saveNow(position: Double) {
+        guard let play else { return }
+        save(play.videoId, play.id, seconds.seconds, Int(position), false)
+    }
+
+    /// The play ends: saved and closed.
+    func close(position: Double) {
+        guard let play else { return }
+        self.play = nil
+        save(play.videoId, play.id, seconds.seconds, Int(position), true)
+    }
 }
