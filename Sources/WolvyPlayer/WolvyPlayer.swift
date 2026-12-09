@@ -28,6 +28,8 @@ public final class WolvyPlayer: NSObject {
     private var listeners: [WeakListener] = []
     private var keys: FairPlayKeys?
     private var video: WolvyVideo?
+    /// What the last ``load(_:autoplay:preferDownload:)`` asked for: ``retry()`` loads the same way.
+    private(set) var preferDownload = true
     private var data: WolvyPlaybackData?
     private var generation = 0
     private var readySent = false
@@ -112,6 +114,7 @@ public final class WolvyPlayer: NSObject {
         localRenewTried = false
         localRecovering = false
         self.video = video
+        self.preferDownload = preferDownload
         data = nil
         fatal = nil
         readySent = false
@@ -239,7 +242,7 @@ public final class WolvyPlayer: NSObject {
     public func retry() throws {
         if released { throw Self.destroyed }
         guard let video else { return }
-        guard data != nil else { try load(video, autoplay: wantPlay); return }
+        guard data != nil else { try load(video, autoplay: wantPlay, preferDownload: preferDownload); return }
         fatal = nil
         recovery.reset()
         reload()

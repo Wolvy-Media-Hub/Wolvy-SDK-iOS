@@ -413,6 +413,20 @@ final class PlayerTests: XCTestCase {
         XCTAssertThrowsError(try player.play()) { XCTAssertEqual(($0 as? WolvyError)?.reason, "app_not_allowed") }
     }
 
+    func testRetryLoadsAsTheLastLoadAsked() async throws {
+        let player = WolvyPlayer(source: RefusingSource())
+        let recorder = Recorder()
+        player.addListener(recorder)
+        try player.load(WolvyVideo(videoId: "v", accountId: 1, viewerToken: "t"), preferDownload: false)
+        for _ in 0 ..< 50 where recorder.errors.isEmpty { try await Task.sleep(nanoseconds: 20_000_000) }
+        try player.retry()
+        XCTAssertFalse(player.preferDownload) // still streams
+        for _ in 0 ..< 50 where recorder.errors.count < 2 { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(recorder.errors.map(\.reason), ["app_not_allowed", "app_not_allowed"])
+        try player.load(WolvyVideo(videoId: "v", accountId: 1, viewerToken: "t"))
+        XCTAssertTrue(player.preferDownload)
+    }
+
     func testControlsCheckTheirArguments() throws {
         let player = WolvyPlayer(source: RefusingSource())
         let recorder = Recorder()
