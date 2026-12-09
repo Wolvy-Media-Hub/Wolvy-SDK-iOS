@@ -44,6 +44,9 @@ public final class WolvyPlayer: NSObject {
     private var cues: [Cue] = []
     private var cueText: String?
     private var recovery = RecoveryPolicy()
+    /// Fresh playback data is on its way after an error: more errors of the item it replaces are
+    /// the same failure (AVFoundation can signal one twice), not another to recover from.
+    private var reloading = false
     private let progress = ProgressTracker()
     private var licenceFailure: FairPlayKeys.Failure?
     private var itemObservations: [NSKeyValueObservation] = []
@@ -114,6 +117,7 @@ public final class WolvyPlayer: NSObject {
         playingSent = nil
         wantPlay = autoplay
         recovery = RecoveryPolicy()
+        reloading = false
         progress.reset()
         heights = []
         selectedHeight = nil
@@ -248,6 +252,7 @@ public final class WolvyPlayer: NSObject {
 
     private func prepare(start: Double) {
         guard let video, let data else { return }
+        reloading = false
         configureAudioSession()
         tearDownItem()
         applyExternalPlayback(data)
@@ -288,9 +293,12 @@ public final class WolvyPlayer: NSObject {
             prepareLocal(start: position)
             return
         }
+        reloading = true
         fetch(generation, sessionId: data?.sessionId) { [weak self] d in
-            self?.data = d
-            self?.prepare(start: position)
+            // Failed meanwhile (the error is shown and every control throws it): nothing plays.
+            guard let self, self.fatal == nil else { return }
+            self.data = d
+            self.prepare(start: position)
         }
     }
 
@@ -405,6 +413,7 @@ public final class WolvyPlayer: NSObject {
             }
             return
         }
+        guard !reloading else { return }
         let licence = licenceFailure
         switch recovery.onError() {
         case .reload:
