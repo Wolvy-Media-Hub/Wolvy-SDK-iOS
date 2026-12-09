@@ -230,6 +230,26 @@ final class AppAttestorTests: XCTestCase {
         XCTAssertEqual(store.keyId, service.attested.first?.0)
     }
 
+    func testAKeyAppleNoLongerHasIsReplacedInTheSameProof() async {
+        // A reinstall: the key id is still in the Keychain, but Apple's key is gone.
+        for shared in [false, true] {
+            let wolvy = FakeWolvy(), service = FakeAttest(), store = MemoryStore()
+            if shared { store.shared = "old-key" } else { store.keyId = "old-key" }
+            service.assertError = DCError(.invalidKey)
+            wolvy.answers = [FakeWolvy.setUp, FakeWolvy.key]
+            let k = await wolvy.attestor(service, store).keyFor(33)
+            XCTAssertEqual(k?.keyId, FakeWolvy.keyId)
+            // One challenge, used for the new key's attestation; no assertion was sent.
+            XCTAssertEqual(wolvy.calls.map(\.0), ["app_challenge", "app_attest"])
+            XCTAssertNotNil(wolvy.calls[1].1["attestation"])
+            XCTAssertNil(wolvy.calls[1].1["assertion"])
+            XCTAssertEqual(service.attested.first?.1, bound())
+            XCTAssertEqual(store.keyId, service.attested.first?.0)
+            XCTAssertNotEqual(store.keyId, "old-key")
+            XCTAssertNil(store.shared)
+        }
+    }
+
     func testAnythingButAV4AnswerIsUnproven() async {
         let v3: (Int, [String: Any]) = (200, ["status": "success", "key_id": "3.1795309600.\(String(repeating: "b", count: 32))",
                                              "key": "secret", "expires_at": 1_795_309_600, "ttl": 21_600])

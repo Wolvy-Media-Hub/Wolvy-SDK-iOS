@@ -78,7 +78,8 @@ protocol AttestKeyStore: Sendable {
 ///    SHA-256 of ``AppSigning/bound(challenge:accountId:platform:appId:pointHash:)``, which covers
 ///    the device key; every later time, an assertion with that account's stored key.
 ///    `POST {api}/app_attest` (with `device_key`) checks it and answers a v4 key id (6 hours) and
-///    no secret. Wolvy answering `attest_again` (it does not know the key) starts over with a new key.
+///    no secret. Wolvy answering `attest_again` (it does not know the key) starts over with a new key;
+///    a stored key Apple no longer has (a reinstall) is replaced by a new one in the same proof.
 /// 3. The key's clock offset (Wolvy's time minus the phone's) times every signature and the key's
 ///    renewal, so a phone whose clock is wrong still signs within the server's window.
 ///
@@ -179,11 +180,15 @@ actor AppAttestor {
         // No device key (no Secure Enclave, or the Keychain can't be read yet): nothing to sign with.
         guard let device = device() else { throw Unproven(reason: "no device key", againAfter: Self.againFailed) }
         let challenge = try await challenge(accountId)
+        // A stored key Apple no longer has (the app was deleted and installed again, or the phone
+        // restored): a new key is attested in the same proof, with the challenge not yet used.
         if let stored = store.load(accountId) {
+            guard let signed = try await assertion(stored, challenge: challenge, accountId: accountId, device: device,
+                                                   forget: { self.store.delete(accountId) }) else {
+                return try await attestNewKey(accountId, challenge: challenge, device: device)
+            }
             let (status, json) = try await send(accountId, challenge: challenge, device: device, fields: [
-                ("key_id", stored),
-                ("assertion", try await assertion(stored, challenge: challenge, accountId: accountId, device: device,
-                                                  forget: { self.store.delete(accountId) }).base64EncodedString()),
+                ("key_id", stored), ("assertion", signed.base64EncodedString()),
             ])
             if status == 409, AppSigning.string(json["code"]) == "attest_again" {
                 store.delete(accountId)
@@ -194,10 +199,12 @@ actor AppAttestor {
         if let shared = store.loadShared() {
             // The key earlier versions kept for the whole app: it is this account's if Wolvy knows
             // it, and is then kept as this account's.
+            guard let signed = try await assertion(shared, challenge: challenge, accountId: accountId, device: device,
+                                                   forget: { self.store.deleteShared() }) else {
+                return try await attestNewKey(accountId, challenge: challenge, device: device)
+            }
             let (status, json) = try await send(accountId, challenge: challenge, device: device, fields: [
-                ("key_id", shared),
-                ("assertion", try await assertion(shared, challenge: challenge, accountId: accountId, device: device,
-                                                  forget: { self.store.deleteShared() }).base64EncodedString()),
+                ("key_id", shared), ("assertion", signed.base64EncodedString()),
             ])
             if status == 409, AppSigning.string(json["code"]) == "attest_again" {
                 // Another account's (it stays for that one): a key of this account's own.
@@ -242,14 +249,14 @@ actor AppAttestor {
         return k
     }
 
-    /// `forget` drops the stored key when Apple no longer has it.
+    /// An assertion with `keyId`, or nil when Apple no longer has the key: `forget` then drops it.
     private func assertion(_ keyId: String, challenge: String, accountId: Int64, device: DeviceIdentity,
-                           forget: () -> Void) async throws -> Data {
+                           forget: () -> Void) async throws -> Data? {
         do {
             return try await service.generateAssertion(keyId, clientDataHash: bound(challenge, accountId, device))
         } catch let error as DCError where error.code == .invalidKey {
-            forget() // the key is gone (reinstall, restore, new device): attest a new one next time
-            throw Unproven(reason: "invalid key", againAfter: 0)
+            forget() // the key is gone (reinstall, restore, new device)
+            return nil
         } catch {
             throw Unproven(reason: "generateAssertion failed", againAfter: Self.againFailed)
         }
