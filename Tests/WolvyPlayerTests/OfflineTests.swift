@@ -664,6 +664,46 @@ final class DownloadViewerTests: XCTestCase {
     }
 
     @MainActor
+    func testARestartUnderWayIsNotStartedTwice() async throws {
+        let id = "test-restart-twice"
+        try await withStore(id) { downloads in
+            let before = downloads.source
+            defer { downloads.source = before }
+            downloads.source = stubbedSource()
+            let sent = stub(200, grant(9))
+            var r = record(id, downloadId: 9, done: false, kept: mine)
+            r.location = nil
+            r.failure = "network"
+            downloads.store.put(r)
+            try? FileManager.default.removeItem(at: WolvyDownloads.keyFile(id))
+
+            // Retry tapped twice within the round trip: one request, so at most one task.
+            async let first: Void = downloads.restartNow(r, hint: nil)
+            async let second: Void = downloads.restartNow(r, hint: nil)
+            _ = await (first, second)
+            XCTAssertEqual(sent.value.count, 1)
+            // Once it is over, the download can be restarted again.
+            await downloads.restartNow(try XCTUnwrap(downloads.store.get(id)), hint: nil)
+            XCTAssertEqual(sent.value.count, 2)
+        }
+    }
+
+    @MainActor
+    func testCallsThatContinueADownloadWaitForTheSessionsTasks() {
+        let gate = StartGate()
+        var ran: [Int] = []
+        gate.run { ran.append(1) }
+        gate.run { ran.append(2) }
+        XCTAssertTrue(ran.isEmpty)
+        XCTAssertFalse(gate.isOpen)
+        gate.open()
+        XCTAssertEqual(ran, [1, 2])
+        gate.run { ran.append(3) }
+        gate.open()
+        XCTAssertEqual(ran, [1, 2, 3])
+    }
+
+    @MainActor
     func testAnotherViewersTokenNeitherRestartsNorRenewsNorRevokes() async throws {
         let id = "test-other-viewer"
         try await withStore(id) { downloads in

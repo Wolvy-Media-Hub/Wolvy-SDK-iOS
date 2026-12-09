@@ -93,6 +93,12 @@ public final class WolvyDownloads: NSObject {
     private var lastEmitted: [String: (Double, Int64)] = [:]
     private var progressTimer: Timer?
     private var renewals: [String: Task<Renewal, Never>] = [:]
+    /// The restarts under way: the download id each video's restart is for. A second restart of
+    /// the same download while one runs (Retry tapped twice) would start a second task.
+    private var restarting: [String: Int64] = [:]
+    /// Opens once the background session's tasks from earlier runs are adopted. Calls that continue
+    /// a download wait for it: before, a task still running would not be found and a second started.
+    let started = StartGate()
     private var listeners: [WeakDownloadListener] = []
     private let monitor = NWPathMonitor()
     private var wasOnline = false
@@ -157,6 +163,10 @@ public final class WolvyDownloads: NSObject {
         guard preparing[id] == nil else { return }
         if let r = store.get(id) {
             if Self.continues(r, with: video) {
+                guard started.isOpen else {
+                    started.run { [weak self] in try? self?.download(video, maxHeight: maxHeight) }
+                    return
+                }
                 continueDownload(r, video)
                 return
             }
@@ -187,6 +197,10 @@ public final class WolvyDownloads: NSObject {
 
     /// Resumes a paused download (or restarts a failed one).
     public func resume(_ videoId: String) {
+        guard started.isOpen else {
+            started.run { [weak self] in self?.resume(videoId) }
+            return
+        }
         guard let r = store.get(videoId), r.isActive, !r.done else { return }
         guard let updated = store.update(r, { $0.paused = false; $0.failure = nil }) else { return }
         if let task = tasks[videoId] {
@@ -472,6 +486,8 @@ public final class WolvyDownloads: NSObject {
         // The record names its task, so the task's events find it even before the background
         // session's tasks are adopted at the next launch.
         let tracked = store.update(record) { $0.taskId = task.taskIdentifier } ?? record
+        // A task the video still has would download it a second time, and pause or remove would not reach it.
+        if let old = tasks[tracked.videoId], old !== task { old.cancel() }
         tasks[tracked.videoId] = task
         progress[tracked.videoId] = 0
         liveBytes[tracked.videoId] = 0
@@ -530,6 +546,9 @@ public final class WolvyDownloads: NSObject {
     }
 
     func restartNow(_ r: OfflineRecord, hint: String?) async {
+        guard restarting[r.videoId] != r.downloadId else { return }
+        restarting[r.videoId] = r.downloadId
+        defer { if restarting[r.videoId] == r.downloadId { restarting[r.videoId] = nil } }
         guard let token = await pickToken(r, hint: hint) else {
             if let failed = store.update(r, { $0.failure = "viewer_token_required" }) { emitFailed(snapshot(failed), Self.viewerTokenNeeded) }
             return
@@ -961,9 +980,12 @@ public final class WolvyDownloads: NSObject {
         if !tasks.isEmpty { startProgressTimer() }
         // A download whose task is gone (the app was closed while it was prepared): it starts over
         // when the app calls download() or resume() again.
-        for r in store.downloads() where r.isActive && !r.done && r.failure == nil && tasks[r.videoId] == nil && preparing[r.videoId] == nil {
+        for r in store.downloads() where r.isActive && !r.done && r.failure == nil && tasks[r.videoId] == nil
+            && preparing[r.videoId] == nil && restarting[r.videoId] == nil {
             store.update(r) { $0.failure = "interrupted" }
         }
+        // The calls that waited for this go on now.
+        started.open()
         maintain(force: false)
     }
 
@@ -1090,6 +1112,26 @@ private struct OfflineAskSource: WolvyPlaybackSource {
 
     func fetch(video: WolvyVideo, sessionId: String?) async throws -> WolvyPlaybackData {
         try await base.fetchOffline(video: video, ask: ask)
+    }
+}
+
+/// Work that waits for one moment at start (the background session's tasks adopted), then runs
+/// in the order it came; anything after that runs at once.
+@MainActor
+final class StartGate {
+    private(set) var isOpen = false
+    private var waiting: [@MainActor () -> Void] = []
+
+    func run(_ work: @escaping @MainActor () -> Void) {
+        if isOpen { work() } else { waiting.append(work) }
+    }
+
+    func open() {
+        guard !isOpen else { return }
+        isOpen = true
+        let ready = waiting
+        waiting = []
+        for work in ready { work() }
     }
 }
 
