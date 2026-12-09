@@ -99,8 +99,8 @@ public struct WolvyPlaybackData: Sendable {
     /// The FairPlay application certificate.
     var certificateUrl: URL { apiBase.appendingPathComponent("process_videos/fairplay.cer") }
 
-    /// The HLS playlist of `video` on this media server, in the CDN's path form (as the Worker
-    /// builds it for Safari): `/p/{cdn_token}/{exp}/{session}/{account}/{video}/hls/playlist.m3u8`.
+    /// The HLS playlist of `video` on this media server, in the path form the web player uses:
+    /// `/p/{cdn_token}/{exp}/{session}/{account}/{video}/hls/playlist.m3u8`.
     /// Every segment address inherits the token and the session id from it.
     func playlistUrl(_ video: WolvyVideo) throws -> URL {
         var prefix = ""

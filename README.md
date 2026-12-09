@@ -47,7 +47,7 @@ In SwiftUI, wrap `WolvyPlayerView` in a `UIViewRepresentable` and keep the `Wolv
 
 ### Short viewer tokens (recommended)
 
-A viewer token is good for any video of your account until it expires, so keep it short (for example 10 minutes) and give the player a way to get a fresh one from your server:
+A viewer token is for one video and one viewer, and plays it until it expires, so keep it short (for example 10 minutes) and give the player a way to get a fresh one from your server:
 
 ```swift
 let video = try WolvyVideo(videoId: id, accountId: account, viewerToken: tokenFromYourServer) { video in
@@ -87,7 +87,7 @@ The proof also covers a signing key the SDK makes once per install in the phone'
 A viewer downloads a video in your app and watches it without a connection until its licence ends. The video stays encrypted with FairPlay in the app's storage (removed with the app) and plays only on that iPhone or iPad. Wolvy decides who may download, never the app:
 
 - **Your account** turns offline on in the dashboard (every Multi-DRM plan) and sets how many days a download plays (7 by default, up to 30) and how many devices a viewer may hold downloads on (2 by default).
-- **Your server** allows it per viewer: `allow_download: true` (or a number of days) on `POST /v1/videos/{id}/playback-tokens`.
+- **Your server** allows it per viewer: `allow_download: true` (or a whole number of days, 1 to 30) on `POST /v1/videos/{id}/playback-tokens`.
 - **Only proven apps** download: set up app protection first (above). A copy signed by someone else is refused (`attestation_required`). The device a download counts on is the one whose Secure Enclave key signed it.
 
 Downloads go on in the background. Pass the system's background call on from your app delegate, so a download that finishes while your app is closed is recorded (in SwiftUI, through `@UIApplicationDelegateAdaptor`):
@@ -118,15 +118,15 @@ try player.load(WolvyVideo(videoId: videoId, accountId: accountId, viewerToken: 
 | `remove(_:)`, `removeAll()` | Deletes the files and the key, and tells Wolvy (now or when next online), which frees the viewer's device; the token provider given with the video goes too. **Call `removeAll()` when the viewer signs out** |
 | `clearTokenProviders()` | Removes every token provider: those given with downloads' videos and `tokenProvider`. Call it when the code that registered the providers goes away (a React Native JavaScript reload, a Flutter engine that detaches), then register new ones. Requests already under way call none of the old ones afterwards |
 | `list()`, `get(_:)` | `list()` is newest first. `WolvyDownload`: `state` (`queued`, `downloading`, `paused`, `downloaded`, `expired`, `revoked`, `failed`), `percent`, `bytes`, `height`, `expiresAt`, `error` |
-| `sync()` | Sends offline plays, deletes revoked downloads and renews due licences. The SDK also does it at start, when the network comes back and after each play |
+| `sync()` | Sends offline plays, deletes revoked downloads and renews due licences. The SDK also does it at start, when the network comes back and when a play of a downloaded video ends (the video ends, another one is loaded or the player is released) |
 | Events (`WolvyDownloadListener`) | `onDownloadProgress`, `onDownloadState`, `onDownloadFailed(_:error:)`, `onDownloadRemoved(_:)`, on the main thread |
 | Playing | `player.load(video)` plays the downloaded copy when there is one for the same viewer (the `vid` in `video`'s token is the viewer it was downloaded for), with or without a connection; another viewer's token streams. `load(video, preferDownload: false)` streams |
 
 - **Licence time** counts from the download (or the last renewal), played or not, and FairPlay itself enforces the end. While the phone is online, the SDK renews it by itself with a token that allows downloads and is for the download's viewer (its `vid`): the one the video is played with, the one kept with the download while it is valid, or `tokenProvider`'s. Another viewer's token is never used for it, so `tokenProvider` may return the token of whoever is signed in. An active viewer never sees an expiry; a phone that stays offline past the end gets `download_expired` until it is online again. Online, a copy whose licence ended and can't be renewed (no token that allows downloads, or Wolvy refuses) streams instead, with the token `load` was given.
-- **Revocation:** when you remove a viewer's downloads (dashboard, or `DELETE /v1/viewers/{viewer_id}/downloads`), or the viewer may no longer download, the SDK finds it the next time the phone is online (it asks at start, when the network comes back and after each play) and deletes the files (`revoked`). A phone that never comes online keeps playing until its licence ends: that is the limit of offline DRM everywhere.
-- **Analytics:** a download is not a view. Plays of a downloaded video are kept on the phone and sent when it is online.
+- **Revocation:** when you remove a viewer's downloads (dashboard, or `DELETE /v1/viewers/{viewer_id}/downloads`), or the viewer may no longer download, the SDK finds it the next time the phone is online (it asks at start, when the network comes back and when a play ends) and deletes the files (`revoked`). A phone that never comes online keeps playing until its licence ends: that is the limit of offline DRM everywhere.
+- **Analytics:** a download is not a view. Plays of a downloaded video are kept on the phone and sent once they end, when it is online. A play still going when the app is closed is saved every 15 seconds and when the app goes to the background, and sent after the next start.
 - **iPhone Storage:** iOS lists downloaded videos under your app in Settings → General → iPhone Storage, where the viewer can delete them. The SDK then reports `download_missing`; `download` fetches it again.
-- **Failure reasons:** `offline_not_allowed`, `download_not_allowed`, `device_limit`, `attestation_required`, `download_not_supported`, `download_revoked`, `download_expired`, `download_missing`, `licence_refused`, `storage_full`, `network`, `viewer_token_required`.
+- **Failure reasons:** `offline_not_allowed`, `download_not_allowed`, `device_limit`, `attestation_required`, `viewer_token_required`, `download_not_supported`, `licence_refused`, `storage_full`, `network`, `interrupted`, `download_failed`, `download_missing`, `download_expired`, `download_revoked`, `download_not_found`, `video_not_found`.
 
 ## API
 

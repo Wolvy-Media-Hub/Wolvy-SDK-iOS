@@ -280,9 +280,10 @@ public final class WolvyDownloads: NSObject {
         preparing[videoId] ?? store.get(videoId).map(snapshot)
     }
 
-    /// Sends the plays of downloaded videos to Wolvy, learns of revoked downloads (and deletes
+    /// Sends the ended plays of downloaded videos to Wolvy, learns of revoked downloads (and deletes
     /// them), and renews licences that are due. The SDK does this by itself at start, when the
-    /// network comes back and after each play; call it when the app comes to the front if you like.
+    /// network comes back and when a play of a downloaded video ends; call it when the app comes to
+    /// the front if you like.
     public func sync() {
         maintain(force: true)
     }

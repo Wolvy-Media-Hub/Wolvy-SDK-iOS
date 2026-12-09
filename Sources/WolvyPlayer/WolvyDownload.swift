@@ -44,8 +44,11 @@ public struct WolvyDownload: Equatable, Sendable {
 /// is off for the account, or its plan isn't Multi-DRM), `download_not_allowed` (the viewer token
 /// has no `allow_download`), `device_limit` (the viewer has downloads on too many devices),
 /// `attestation_required` (only a proven app may download: set up app protection),
-/// `download_not_supported`, `download_revoked`, `download_not_found`, `video_not_found`,
-/// `licence_refused`, `storage_full`, `network`, `viewer_token_required`.
+/// `viewer_token_required` (no token that allows downloads for a restart), `download_not_supported`,
+/// `licence_refused`, `storage_full`, `network`, `interrupted` (the app was closed while the download
+/// was prepared: `download` or `resume` starts it again), `download_failed`, `download_missing` (the
+/// files were deleted, for example in iPhone Storage), `download_expired`, `download_revoked`,
+/// `download_not_found`, `video_not_found`.
 @MainActor
 public protocol WolvyDownloadListener: AnyObject {
     /// About every second while downloading.
