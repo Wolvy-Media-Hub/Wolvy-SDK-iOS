@@ -274,6 +274,26 @@ final class OfflineStoreTests: XCTestCase {
         again.drop(deleted)
         XCTAssertEqual(OfflineStore(dir: dir).all().map(\.downloadId), [2])
     }
+
+    @MainActor
+    func testPlaysLeftOpenByAnEndedRunAreClosedAtStart() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // The app was closed while a downloaded video played: its play is still open.
+        let store = OfflineStore(dir: dir)
+        var r = record("a", downloadId: 1)
+        r.plays.append(OfflinePlay(id: "p2", startedAt: 5, seconds: 40, position: 41, open: false))
+        store.put(r)
+        store.put(record("b", downloadId: 2))
+        XCTAssertEqual(store.all().flatMap(\.plays).filter(\.open).count, 2)
+
+        let next = OfflineStore(dir: dir)
+        next.closeOpenPlays()
+        XCTAssertTrue(OfflineStore(dir: dir).all().flatMap(\.plays).allSatisfy { !$0.open })
+        XCTAssertEqual(next.get("a")?.plays.map(\.seconds), [2, 40])
+    }
 }
 
 /// The downloaded copy, the background session and the token providers.

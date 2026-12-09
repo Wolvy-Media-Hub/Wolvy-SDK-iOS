@@ -107,6 +107,8 @@ public final class WolvyDownloads: NSObject {
         UserDefaults.standard.removeObject(forKey: Self.oldInstallIdKey)
         userAgent = "wolvy-ios/\(WolvyPlayer.sdkVersion) (iOS \(UIDevice.current.systemVersion); \(Bundle.main.bundleIdentifier ?? "app"))"
         super.init()
+        // A play still open belongs to a run that ended: it is over, and goes with the next report.
+        store.closeOpenPlays()
         let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
         config.sessionSendsLaunchEvents = true
         downloadSession = AVAssetDownloadURLSession(configuration: config, assetDownloadDelegate: self, delegateQueue: .main)
