@@ -700,7 +700,7 @@ final class DownloadViewerTests: XCTestCase {
     func testAReportIsCutIntoRequestsWolvyTakes() throws {
         // Many downloads with the most plays each: cut by size, every body under the limit.
         let big = (0 ..< 60).map { played("v\($0)", downloadId: Int64($0 + 1), plays: 250) }
-        let chunks = WolvyDownloads.reportChunks(account: 33, big.map { WolvyDownloads.reportItem($0) })
+        let chunks = WolvyDownloads.reportChunks(account: 33, big.map { WolvyDownloads.reportItem($0, clockOffset: 0) })
         XCTAssertGreaterThan(chunks.count, 2)
         XCTAssertEqual(chunks.flatMap { $0.map(\.record.downloadId) }, Array(Int64(1) ... 60))
         for chunk in chunks {
@@ -714,7 +714,24 @@ final class DownloadViewerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(first.count, OfflineRules.syncMaxBytes)
         // Small entries: 50 a request.
         let small = (0 ..< 120).map { played("s\($0)", downloadId: Int64($0 + 1), plays: 0) }
-        XCTAssertEqual(WolvyDownloads.reportChunks(account: 33, small.map { WolvyDownloads.reportItem($0) }).map(\.count), [50, 50, 20])
+        XCTAssertEqual(WolvyDownloads.reportChunks(account: 33, small.map { WolvyDownloads.reportItem($0, clockOffset: 0) }).map(\.count), [50, 50, 20])
+    }
+
+    func testPlaysAreReportedOnWolvysClock() throws {
+        // A phone 15 minutes behind Wolvy recorded the play by its own clock.
+        var r = played("v", downloadId: 12, plays: 0)
+        r.plays = [OfflinePlay(id: "3f1c2a9e-0000-4000-8000-000000000001", startedAt: 1_765_180_800, seconds: 95, position: 120, open: false)]
+        let item = WolvyDownloads.reportItem(r, clockOffset: 900)
+        let sent = try XCTUnwrap((item.entry["plays"] as? [[String: Any]])?.first)
+        XCTAssertEqual((sent["started_at"] as? NSNumber)?.int64Value, 1_765_181_700)
+        let moved = OfflinePlay(id: r.plays[0].id, startedAt: 1_765_181_700, seconds: 95, position: 120, open: false)
+        XCTAssertEqual(item.entry["sig"] as? String,
+                       OfflineRules.signature(reportKey: r.reportKey, message: OfflineRules.syncMessage(downloadId: 12, deleted: false, plays: [moved])))
+        // The answer settles the plays as they are kept on the phone.
+        XCTAssertEqual(item.plays, r.plays)
+        XCTAssertEqual(OfflineRules.onServerClock(r.plays, offset: -3_600).first?.startedAt, 1_765_177_200)
+        XCTAssertEqual(OfflineRules.onServerClock(r.plays, offset: 0), r.plays)
+        XCTAssertEqual(OfflineRules.onServerClock([OfflinePlay(id: "x", startedAt: .max, seconds: 1, position: 1, open: false)], offset: 5).first?.startedAt, .max)
     }
 
     @MainActor
@@ -730,6 +747,7 @@ final class DownloadViewerTests: XCTestCase {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubProtocol.self]
         let wolvy = FakeWolvy()
+        wolvy.now = 1_795_288_000 - 900 // the phone is 15 minutes behind Wolvy
         wolvy.answers = [FakeWolvy.setUp, FakeWolvy.key, FakeWolvy.setUp, FakeWolvy.key]
         downloads.source = WolvyAppRenderVideoSource(appId: "net.wolvy.test", sdk: "wolvy-ios/1.0.1", apiBase: URL(string: "https://wolvy.invalid/api")!,
                                                      session: URLSession(configuration: config), attestor: wolvy.attestor(FakeAttest(), MemoryStore()),
@@ -738,15 +756,19 @@ final class DownloadViewerTests: XCTestCase {
         downloads.store.put(b)
         // Account 33's report is refused; account 44's is taken.
         let accounts = Box<[Int64]>([])
+        let starts = Box<[Int64]>([])
         StubProtocol.handler = { _ in
             let body = (try? JSONSerialization.jsonObject(with: Data((StubProtocol.lastBody ?? "").utf8))) as? [String: Any]
             let account = (body?["user_id"] as? NSNumber)?.int64Value ?? 0
             accounts.value.append(account)
+            let downloads = body?["downloads"] as? [[String: Any]] ?? []
+            starts.value += downloads.flatMap { ($0["plays"] as? [[String: Any]] ?? []).compactMap { ($0["started_at"] as? NSNumber)?.int64Value } }
             if account == 33 { return (503, try JSONSerialization.data(withJSONObject: ["status": "error", "code": "not_available"])) }
             return (200, try JSONSerialization.data(withJSONObject: ["status": "success", "downloads": [["result": "ok", "state": "active"]]]))
         }
         await downloads.report([a, b])
         XCTAssertEqual(accounts.value, [33, 44])
+        XCTAssertEqual(starts.value, [1_795_000_900, 1_795_000_900]) // on Wolvy's clock
         XCTAssertEqual(downloads.store.get(a.videoId)?.plays.count, 1) // kept for the next report
         XCTAssertEqual(downloads.store.get(b.videoId)?.plays.count, 0) // reported
     }

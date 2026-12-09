@@ -727,7 +727,13 @@ public final class WolvyDownloads: NSObject {
     func report(_ due: [OfflineRecord]) async {
         let byAccount = Dictionary(grouping: due, by: \.accountId)
         for account in byAccount.keys.sorted() {
-            let items = (byAccount[account] ?? []).map { Self.reportItem($0) }
+            // Wolvy takes reports from proven apps only, and checks when each play started by its
+            // own clock: the plays are moved to it with the app key's clock offset.
+            guard let offset = await source.clockOffset(accountId: account) else {
+                NSLog("[WolvyPlayer] downloads: report not sent now (the app is not verified)")
+                continue
+            }
+            let items = (byAccount[account] ?? []).map { Self.reportItem($0, clockOffset: offset) }
             for chunk in Self.reportChunks(account: account, items) {
                 guard let answer = await postReport(account, Self.reportBody(account, chunk)) else { break }
                 let results = answer["downloads"] as? [[String: Any]] ?? []
@@ -747,17 +753,19 @@ public final class WolvyDownloads: NSObject {
         let size: Int
     }
 
-    /// `r`'s entry: its ended plays (at most ``OfflineRules/syncMaxPlays``), whether it was
-    /// deleted, and the signature by its report key.
-    nonisolated static func reportItem(_ r: OfflineRecord) -> ReportItem {
+    /// `r`'s entry: its ended plays (at most ``OfflineRules/syncMaxPlays``) with their start on
+    /// Wolvy's clock (`clockOffset`: Wolvy's time minus the phone's), whether it was deleted, and
+    /// the signature by its report key.
+    nonisolated static func reportItem(_ r: OfflineRecord, clockOffset: Int64) -> ReportItem {
         let plays = Array(r.plays.filter { !$0.open && $0.seconds > 0 }.prefix(OfflineRules.syncMaxPlays))
+        let sent = OfflineRules.onServerClock(plays, offset: clockOffset)
         let deleted = r.status == OfflineRecord.deleted
         let entry: [String: Any] = [
             "download_id": r.downloadId,
             "deleted": deleted,
-            "plays": plays.map { ["id": $0.id, "started_at": $0.startedAt, "seconds": $0.seconds, "position": $0.position] },
+            "plays": sent.map { ["id": $0.id, "started_at": $0.startedAt, "seconds": $0.seconds, "position": $0.position] },
             "sig": OfflineRules.signature(reportKey: r.reportKey,
-                                          message: OfflineRules.syncMessage(downloadId: r.downloadId, deleted: deleted, plays: plays)),
+                                          message: OfflineRules.syncMessage(downloadId: r.downloadId, deleted: deleted, plays: sent)),
         ]
         return ReportItem(record: r, plays: plays, entry: entry, size: jsonSize(entry))
     }

@@ -98,6 +98,16 @@ enum OfflineRules {
         "\(downloadId)|\(deleted ? "1" : "0")|" + plays.map { "\($0.id),\($0.startedAt),\($0.seconds),\($0.position)" }.joined(separator: ";")
     }
 
+    /// `plays` with their start moved by `offset` (Wolvy's clock minus the phone's): a phone whose
+    /// clock is wrong records plays by it, and Wolvy skips a play whose start is far from its own time.
+    static func onServerClock(_ plays: [OfflinePlay], offset: Int64) -> [OfflinePlay] {
+        plays.map { p in
+            let (moved, overflow) = p.startedAt.addingReportingOverflow(offset)
+            return OfflinePlay(id: p.id, startedAt: overflow ? p.startedAt : max(0, moved), seconds: p.seconds,
+                               position: p.position, open: p.open)
+        }
+    }
+
     /// HMAC-SHA256, hex, with the download's report key used as text, as the server does.
     static func signature(reportKey: String, message: String) -> String {
         AppSigning.hmacHex(key: reportKey, message: message)
