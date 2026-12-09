@@ -179,7 +179,7 @@ Xcode 16 or later:
 xcodebuild -scheme WolvyPlayer -destination 'platform=iOS Simulator,name=iPhone 17' test
 ```
 
-`Sample/` is a small SwiftUI app that plays the `embed_url` you paste, downloads it (Download, Remove, List, Sync; Stream skips the downloaded copy) and logs every event (also to the device log); add `net.wolvy.player.sample` (platform iOS) to a test account's Allowed apps. Its Xcode project is generated from `Sample/project.yml` with [XcodeGen](https://github.com/yonaskolb/XcodeGen). FairPlay plays on real iPhones and iPads only, not in the simulator. `spike/` is the early FairPlay test app (FairPlay, the CDN path form and old videos from an app).
+`Sample/` is a small SwiftUI app that plays the `embed_url` you paste, downloads it (Download, Remove, List, Sync; Stream skips the downloaded copy) and logs every event (also to the device log); add `net.wolvy.player.sample` (platform iOS) to a test account's Allowed apps. Its Xcode project is generated from `Sample/project.yml` with [XcodeGen](https://github.com/yonaskolb/XcodeGen). FairPlay plays on real iPhones and iPads only, not in the simulator.
 
 Other Wolvy SDKs: [web](https://github.com/Wolvy-Media-Hub/Wolvy-SDK) · [PHP](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-PHP) · [Node.js](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-Node) · [Android](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-Android) · [Flutter](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-Flutter) · [React Native](https://github.com/Wolvy-Media-Hub/Wolvy-SDK-React-Native)
 
