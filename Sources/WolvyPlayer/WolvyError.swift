@@ -10,7 +10,8 @@ import Foundation
 /// `country_not_allowed`, `viewer_link_locked`, `rate_limited`, `not_available`; with app
 /// protection, `attestation_required` (the account only allows apps that prove themselves, and this
 /// one could not) and the reasons of Wolvy's refusal of the app's proof: `app_not_genuine` (signed
-/// by a team the account does not list, or a test build), `attestation_failed`. Reasons from the
+/// by a team the account does not list, or a test build), `attestation_failed`, `device_compromised`
+/// (the device failed Wolvy's security checks; code ``Code/deviceNotSupported``). Reasons from the
 /// device: `licence_refused`, `playback_failed`, `network`, `token_provider_failed`.
 ///
 /// Messages never contain tokens.
@@ -21,7 +22,8 @@ public struct WolvyError: Error, LocalizedError, CustomStringConvertible, Equata
         case networkError = "network_error"
         /// The video could not be played (see `reason`).
         case playbackError = "playback_error"
-        /// App-Only is on for the account and this device has no hardware DRM (never on iPhone).
+        /// The device can't play the account's videos: App-Only is on and it has no hardware DRM
+        /// (never on iPhone), or it failed Wolvy's security checks (`device_compromised`).
         case deviceNotSupported = "device_not_supported"
         /// The call needs the video loaded first (seek, setQuality).
         case notReady = "not_ready"

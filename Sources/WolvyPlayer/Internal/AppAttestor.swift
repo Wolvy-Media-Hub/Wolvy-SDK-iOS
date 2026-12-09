@@ -291,7 +291,7 @@ actor AppAttestor {
     }
 
     /// The answer must be a v4 key for this device: `key_id` `4.{expires_at}.{device_key}.{32 hex}`,
-    /// `expires_at` and `ttl`, and no `key` (a secret means an older server). Anything else: unproven.
+    /// `expires_at` and `ttl`, and no `key` (no secret). Anything else: unproven.
     /// Wolvy's time at issue (`expires_at - ttl`) gives the key its clock offset.
     private func appKey(_ accountId: Int64, device: DeviceIdentity, status: Int, json: [String: Any]) throws -> AppKey {
         if AppSigning.string(json["status"]) == "success" {
@@ -306,7 +306,9 @@ actor AppAttestor {
         }
         let code = AppSigning.string(json["code"]) ?? "http_\(status)"
         if ["device_compromised", "app_not_genuine", "attestation_failed"].contains(code) {
-            lastRefusal = WolvyError(.playbackError, AppSigning.string(json["message"]) ?? "This app couldn't verify itself.", reason: code)
+            // A device that fails Wolvy's security checks is not supported, as on Android.
+            lastRefusal = WolvyError(code == "device_compromised" ? .deviceNotSupported : .playbackError,
+                                     AppSigning.string(json["message"]) ?? "This app couldn't verify itself.", reason: code)
         }
         throw Unproven(reason: "app_attest: \(code)", againAfter: Self.wait(afterAttestStatus: status, code: code))
     }

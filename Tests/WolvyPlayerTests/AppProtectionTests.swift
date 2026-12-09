@@ -331,6 +331,16 @@ final class AppAttestorTests: XCTestCase {
         XCTAssertNil(store.keyId) // a refused key is not kept
     }
 
+    func testACompromisedDeviceIsNotSupported() async {
+        let wolvy = FakeWolvy()
+        wolvy.answers = [FakeWolvy.setUp, (403, ["status": "error", "code": "device_compromised"])]
+        let a = wolvy.attestor(FakeAttest(), MemoryStore())
+        _ = await a.keyFor(33)
+        let refusal = await a.refusal()
+        XCTAssertEqual(refusal?.code, .deviceNotSupported)
+        XCTAssertEqual(refusal?.reason, "device_compromised")
+    }
+
     func testABusyOrRateLimitedWolvyIsTriedAgainSoon() async {
         for (status, code) in [(429, "rate_limited"), (503, "not_available"), (500, "server_error")] {
             let wolvy = FakeWolvy(), store = MemoryStore()
