@@ -106,6 +106,8 @@ enum OfflineRules {
     /// At most this many plays per download and downloads per report (the server's limits).
     static let syncMaxPlays = 200
     static let syncMaxDownloads = 50
+    /// A report's body stays under this many bytes (the server takes up to 256 KiB).
+    static let syncMaxBytes = 240_000
 
     /// Whether an error says a stored FairPlay key has ended (`CoreMediaErrorDomain -42800`, as
     /// seen on an iPhone), anywhere in its chain.

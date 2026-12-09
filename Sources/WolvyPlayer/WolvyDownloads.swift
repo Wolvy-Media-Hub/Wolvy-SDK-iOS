@@ -713,37 +713,82 @@ public final class WolvyDownloads: NSObject {
         }
     }
 
-    /// Sends ended plays and deletions to Wolvy, signed per download with its report key. A play is stored once even if sent twice; a deletion frees the viewer's device slot.
-    /// Every active download is in it, with or without plays: the answer gives each one's state,
-    /// so a revocation reaches the phone the next time it is online, not only at the next renewal.
-    private func report() async {
-        let due = store.all().filter { r in r.status != OfflineRecord.revoked || r.plays.contains { !$0.open } }
+    /// Sends ended plays and deletions to Wolvy, signed per download with its report key. A play
+    /// is stored once even if sent twice; a deletion frees the viewer's device slot. Every active
+    /// download is in it, with or without plays: the answer gives each one's state, so a
+    /// revocation reaches the phone the next time it is online, not only at the next renewal.
+    func report() async {
+        await report(store.all().filter { r in r.status != OfflineRecord.revoked || r.plays.contains { !$0.open } })
+    }
+
+    /// Reports `due`, account by account, in requests Wolvy takes (``reportChunks(account:_:)``).
+    /// An account whose report can't go now (the app not proven for it, no network, a refusal)
+    /// leaves the next account's to go on.
+    func report(_ due: [OfflineRecord]) async {
         let byAccount = Dictionary(grouping: due, by: \.accountId)
-        for (account, records) in byAccount {
-            var start = 0
-            while start < records.count {
-                let chunk = Array(records[start..<min(start + OfflineRules.syncMaxDownloads, records.count)])
-                start += OfflineRules.syncMaxDownloads
-                let sent: [(OfflineRecord, [OfflinePlay])] = chunk.map { r in
-                    (r, Array(r.plays.filter { !$0.open && $0.seconds > 0 }.prefix(OfflineRules.syncMaxPlays)))
-                }
-                let entries: [[String: Any]] = sent.map { r, plays in
-                    let deleted = r.status == OfflineRecord.deleted
-                    return [
-                        "download_id": r.downloadId,
-                        "deleted": deleted,
-                        "plays": plays.map { ["id": $0.id, "started_at": $0.startedAt, "seconds": $0.seconds, "position": $0.position] },
-                        "sig": OfflineRules.signature(reportKey: r.reportKey,
-                                                      message: OfflineRules.syncMessage(downloadId: r.downloadId, deleted: deleted, plays: plays)),
-                    ]
-                }
-                guard let answer = await postReport(account, ["user_id": account, "downloads": entries]) else { return }
+        for account in byAccount.keys.sorted() {
+            let items = (byAccount[account] ?? []).map { Self.reportItem($0) }
+            for chunk in Self.reportChunks(account: account, items) {
+                guard let answer = await postReport(account, Self.reportBody(account, chunk)) else { break }
                 let results = answer["downloads"] as? [[String: Any]] ?? []
-                for (i, item) in sent.enumerated() where i < results.count {
-                    settle(item.0, plays: item.1, result: results[i])
+                for (i, item) in chunk.enumerated() where i < results.count {
+                    settle(item.record, plays: item.plays, result: results[i])
                 }
             }
         }
+    }
+
+    /// One download in a report: the record and plays sent (the answer settles them), and its entry.
+    struct ReportItem {
+        let record: OfflineRecord
+        let plays: [OfflinePlay]
+        let entry: [String: Any]
+        /// The entry's size as JSON, in bytes.
+        let size: Int
+    }
+
+    /// `r`'s entry: its ended plays (at most ``OfflineRules/syncMaxPlays``), whether it was
+    /// deleted, and the signature by its report key.
+    nonisolated static func reportItem(_ r: OfflineRecord) -> ReportItem {
+        let plays = Array(r.plays.filter { !$0.open && $0.seconds > 0 }.prefix(OfflineRules.syncMaxPlays))
+        let deleted = r.status == OfflineRecord.deleted
+        let entry: [String: Any] = [
+            "download_id": r.downloadId,
+            "deleted": deleted,
+            "plays": plays.map { ["id": $0.id, "started_at": $0.startedAt, "seconds": $0.seconds, "position": $0.position] },
+            "sig": OfflineRules.signature(reportKey: r.reportKey,
+                                          message: OfflineRules.syncMessage(downloadId: r.downloadId, deleted: deleted, plays: plays)),
+        ]
+        return ReportItem(record: r, plays: plays, entry: entry, size: jsonSize(entry))
+    }
+
+    nonisolated static func reportBody(_ account: Int64, _ items: [ReportItem]) -> [String: Any] {
+        ["user_id": account, "downloads": items.map(\.entry)]
+    }
+
+    /// `items` in the requests Wolvy takes: at most ``OfflineRules/syncMaxDownloads`` downloads
+    /// each, and a body under ``OfflineRules/syncMaxBytes``.
+    nonisolated static func reportChunks(account: Int64, _ items: [ReportItem]) -> [[ReportItem]] {
+        let empty = jsonSize(reportBody(account, []))
+        var chunks: [[ReportItem]] = []
+        var current: [ReportItem] = []
+        var size = empty
+        for item in items {
+            // The body grows by the entry, and the comma before it.
+            if !current.isEmpty, current.count >= OfflineRules.syncMaxDownloads || size + 1 + item.size >= OfflineRules.syncMaxBytes {
+                chunks.append(current)
+                current = []
+                size = empty
+            }
+            size += (current.isEmpty ? 0 : 1) + item.size
+            current.append(item)
+        }
+        if !current.isEmpty { chunks.append(current) }
+        return chunks
+    }
+
+    nonisolated private static func jsonSize(_ object: Any) -> Int {
+        (try? JSONSerialization.data(withJSONObject: object))?.count ?? 0
     }
 
     /// One signed report (purpose `sync`, with `X-Wolvy-Device`). A key Wolvy no longer takes is

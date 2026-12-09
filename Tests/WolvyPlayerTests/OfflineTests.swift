@@ -205,8 +205,8 @@ final class OfflineAnswerTests: XCTestCase {
 }
 
 func offlineRecord(_ id: String, downloadId: Int64, status: String = OfflineRecord.active, meta: String = "{}",
-                   done: Bool = true, taskId: Int? = nil) -> OfflineRecord {
-    var r = OfflineRecord(videoId: id, accountId: 33, viewerToken: "t", downloadId: downloadId, reportKey: "k", seconds: 86_400,
+                   done: Bool = true, taskId: Int? = nil, accountId: Int64 = 33) -> OfflineRecord {
+    var r = OfflineRecord(videoId: id, accountId: accountId, viewerToken: "t", downloadId: downloadId, reportKey: "k", seconds: 86_400,
                           licensedAt: 1000, expiresAt: 87_400, tier: "HD", height: 720, bandwidth: 2_400_000, title: "T",
                           keyIdentifier: "skd://\(id)", serverId: "25001", location: "Library/x.movpkg", done: done, bytes: 10,
                           paused: false, failure: nil, meta: Data(meta.utf8), status: status, reason: nil,
@@ -686,6 +686,69 @@ final class DownloadViewerTests: XCTestCase {
             await downloads.restartNow(try XCTUnwrap(downloads.store.get(id)), hint: nil)
             XCTAssertEqual(sent.value.count, 2)
         }
+    }
+
+    /// A download with `count` ended plays.
+    private func played(_ id: String, downloadId: Int64, plays count: Int, accountId: Int64 = 33) -> OfflineRecord {
+        var r = offlineRecord(id, downloadId: downloadId, meta: meta, accountId: accountId)
+        r.plays = (0 ..< count).map { i in
+            OfflinePlay(id: UUID().uuidString.lowercased(), startedAt: 1_795_000_000 + Int64(i), seconds: 600, position: 601, open: false)
+        }
+        return r
+    }
+
+    func testAReportIsCutIntoRequestsWolvyTakes() throws {
+        // Many downloads with the most plays each: cut by size, every body under the limit.
+        let big = (0 ..< 60).map { played("v\($0)", downloadId: Int64($0 + 1), plays: 250) }
+        let chunks = WolvyDownloads.reportChunks(account: 33, big.map { WolvyDownloads.reportItem($0) })
+        XCTAssertGreaterThan(chunks.count, 2)
+        XCTAssertEqual(chunks.flatMap { $0.map(\.record.downloadId) }, Array(Int64(1) ... 60))
+        for chunk in chunks {
+            XCTAssertLessThanOrEqual(chunk.count, OfflineRules.syncMaxDownloads)
+            XCTAssertTrue(chunk.allSatisfy { $0.plays.count == OfflineRules.syncMaxPlays })
+            let body = try JSONSerialization.data(withJSONObject: WolvyDownloads.reportBody(33, chunk))
+            XCTAssertLessThan(body.count, OfflineRules.syncMaxBytes)
+        }
+        // A request filled to the limit: the next download goes in the next one.
+        let first = try JSONSerialization.data(withJSONObject: WolvyDownloads.reportBody(33, chunks[0] + [chunks[1][0]]))
+        XCTAssertGreaterThanOrEqual(first.count, OfflineRules.syncMaxBytes)
+        // Small entries: 50 a request.
+        let small = (0 ..< 120).map { played("s\($0)", downloadId: Int64($0 + 1), plays: 0) }
+        XCTAssertEqual(WolvyDownloads.reportChunks(account: 33, small.map { WolvyDownloads.reportItem($0) }).map(\.count), [50, 50, 20])
+    }
+
+    @MainActor
+    func testOneAccountsFailedReportLeavesTheOthersToGoOn() async throws {
+        let downloads = WolvyDownloads.shared
+        let before = downloads.source
+        let a = played("test-report-a", downloadId: 21, plays: 1, accountId: 33)
+        let b = played("test-report-b", downloadId: 22, plays: 1, accountId: 44)
+        defer {
+            downloads.source = before
+            for r in downloads.store.all() where [a.videoId, b.videoId].contains(r.videoId) { downloads.store.drop(r) }
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        let wolvy = FakeWolvy()
+        wolvy.answers = [FakeWolvy.setUp, FakeWolvy.key, FakeWolvy.setUp, FakeWolvy.key]
+        downloads.source = WolvyAppRenderVideoSource(appId: "net.wolvy.test", sdk: "wolvy-ios/1.0.1", apiBase: URL(string: "https://wolvy.invalid/api")!,
+                                                     session: URLSession(configuration: config), attestor: wolvy.attestor(FakeAttest(), MemoryStore()),
+                                                     clock: { 1_795_288_000 })
+        downloads.store.put(a)
+        downloads.store.put(b)
+        // Account 33's report is refused; account 44's is taken.
+        let accounts = Box<[Int64]>([])
+        StubProtocol.handler = { _ in
+            let body = (try? JSONSerialization.jsonObject(with: Data((StubProtocol.lastBody ?? "").utf8))) as? [String: Any]
+            let account = (body?["user_id"] as? NSNumber)?.int64Value ?? 0
+            accounts.value.append(account)
+            if account == 33 { return (503, try JSONSerialization.data(withJSONObject: ["status": "error", "code": "not_available"])) }
+            return (200, try JSONSerialization.data(withJSONObject: ["status": "success", "downloads": [["result": "ok", "state": "active"]]]))
+        }
+        await downloads.report([a, b])
+        XCTAssertEqual(accounts.value, [33, 44])
+        XCTAssertEqual(downloads.store.get(a.videoId)?.plays.count, 1) // kept for the next report
+        XCTAssertEqual(downloads.store.get(b.videoId)?.plays.count, 0) // reported
     }
 
     func testManyRemovesMakeOneReport() {
