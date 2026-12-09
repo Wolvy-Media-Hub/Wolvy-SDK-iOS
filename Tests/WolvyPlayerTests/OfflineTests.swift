@@ -205,13 +205,13 @@ final class OfflineAnswerTests: XCTestCase {
 }
 
 func offlineRecord(_ id: String, downloadId: Int64, status: String = OfflineRecord.active, meta: String = "{}",
-                   done: Bool = true, taskId: Int? = nil, accountId: Int64 = 33) -> OfflineRecord {
+                   done: Bool = true, taskId: Int? = nil, accountId: Int64 = 33, createdAt: Int64 = 1000) -> OfflineRecord {
     var r = OfflineRecord(videoId: id, accountId: accountId, viewerToken: "t", downloadId: downloadId, reportKey: "k", seconds: 86_400,
                           licensedAt: 1000, expiresAt: 87_400, tier: "HD", height: 720, bandwidth: 2_400_000, title: "T",
                           keyIdentifier: "skd://\(id)", serverId: "25001", location: "Library/x.movpkg", done: done, bytes: 10,
                           paused: false, failure: nil, meta: Data(meta.utf8), status: status, reason: nil,
                           plays: [OfflinePlay(id: "p1", startedAt: 1, seconds: 2, position: 3, open: true)],
-                          captionLanguages: ["en"], createdAt: 1000)
+                          captionLanguages: ["en"], createdAt: createdAt)
     r.taskId = taskId
     return r
 }
@@ -771,6 +771,17 @@ final class DownloadViewerTests: XCTestCase {
         XCTAssertEqual(starts.value, [1_795_000_900, 1_795_000_900]) // on Wolvy's clock
         XCTAssertEqual(downloads.store.get(a.videoId)?.plays.count, 1) // kept for the next report
         XCTAssertEqual(downloads.store.get(b.videoId)?.plays.count, 0) // reported
+    }
+
+    @MainActor
+    func testTheListIsNewestFirst() {
+        let downloads = WolvyDownloads.shared
+        let ids = ["test-list-old", "test-list-new", "test-list-mid"]
+        defer { for r in downloads.store.all() where ids.contains(r.videoId) { downloads.store.drop(r) } }
+        for (i, created) in [1_000, 3_000, 2_000].enumerated() {
+            downloads.store.put(offlineRecord(ids[i], downloadId: Int64(40 + i), meta: meta, createdAt: Int64(created)))
+        }
+        XCTAssertEqual(downloads.list().map(\.videoId).filter { ids.contains($0) }, ["test-list-new", "test-list-mid", "test-list-old"])
     }
 
     func testManyRemovesMakeOneReport() {

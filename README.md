@@ -117,7 +117,7 @@ try player.load(WolvyVideo(videoId: videoId, accountId: accountId, viewerToken: 
 | `pause(_:)`, `resume(_:)` | By video id |
 | `remove(_:)`, `removeAll()` | Deletes the files and the key, and tells Wolvy (now or when next online), which frees the viewer's device; the token provider given with the video goes too. **Call `removeAll()` when the viewer signs out** |
 | `clearTokenProviders()` | Removes every token provider: those given with downloads' videos and `tokenProvider`. Call it when the code that registered the providers goes away (a React Native JavaScript reload, a Flutter engine that detaches), then register new ones. Requests already under way call none of the old ones afterwards |
-| `list()`, `get(_:)` | `WolvyDownload`: `state` (`queued`, `downloading`, `paused`, `downloaded`, `expired`, `revoked`, `failed`), `percent`, `bytes`, `height`, `expiresAt`, `error` |
+| `list()`, `get(_:)` | `list()` is newest first. `WolvyDownload`: `state` (`queued`, `downloading`, `paused`, `downloaded`, `expired`, `revoked`, `failed`), `percent`, `bytes`, `height`, `expiresAt`, `error` |
 | `sync()` | Sends offline plays, deletes revoked downloads and renews due licences. The SDK also does it at start, when the network comes back and after each play |
 | Events (`WolvyDownloadListener`) | `onDownloadProgress`, `onDownloadState`, `onDownloadFailed(_:error:)`, `onDownloadRemoved(_:)`, on the main thread |
 | Playing | `player.load(video)` plays the downloaded copy when there is one for the same viewer (the `vid` in `video`'s token is the viewer it was downloaded for), with or without a connection; another viewer's token streams. `load(video, preferDownload: false)` streams |

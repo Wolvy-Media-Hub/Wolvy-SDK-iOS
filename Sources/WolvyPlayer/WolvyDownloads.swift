@@ -267,9 +267,10 @@ public final class WolvyDownloads: NSObject {
         providerGeneration &+= 1
     }
 
-    /// Every download on the phone, those being prepared first.
+    /// Every download on the phone, newest first (those being prepared before the others).
     public func list() -> [WolvyDownload] {
-        preparing.downloads + store.downloads().filter { preparing[$0.videoId] == nil }.map(snapshot)
+        let kept = store.downloads().filter { preparing[$0.videoId] == nil }.sorted { $0.createdAt > $1.createdAt }
+        return preparing.downloads + kept.map(snapshot)
     }
 
     /// One download, or nil.
