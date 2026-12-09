@@ -113,7 +113,7 @@ try player.load(WolvyVideo(videoId: videoId, accountId: accountId, viewerToken: 
 
 | | |
 |---|---|
-| `download(_:maxHeight:)` | The tallest quality at or under `maxHeight` (`WolvyDownloads.defaultMaxHeight`, 720) and its audio and captions. The licence is fetched first, so a refusal costs no bandwidth. Calling it again for the same viewer continues a stopped download or renews a due licence; for another viewer (the token's `vid`) or account, the earlier download is deleted and the video downloaded anew. Throws `download_not_supported` in the simulator, where FairPlay doesn't run |
+| `download(_:maxHeight:)` | The tallest quality at or under `maxHeight` (`WolvyDownloads.defaultMaxHeight`, 720) and its audio and captions. The licence is fetched first, so a refused download uses no bandwidth. Calling it again for the same viewer continues a stopped download or renews a due licence; for another viewer (the token's `vid`) or account, the earlier download is deleted and the video downloaded anew. Throws `download_not_supported` in the simulator, where FairPlay doesn't run |
 | `pause(_:)`, `resume(_:)` | By video id |
 | `remove(_:)`, `removeAll()` | Deletes the files and the key, and tells Wolvy (now or when next online), which frees the viewer's device; the token provider given with the video goes too. **Call `removeAll()` when the viewer signs out** |
 | `clearTokenProviders()` | Removes every token provider: those given with downloads' videos and `tokenProvider`. Call it when the code that registered the providers goes away (a React Native JavaScript reload, a Flutter engine that detaches), then register new ones. Requests already under way call none of the old ones afterwards |

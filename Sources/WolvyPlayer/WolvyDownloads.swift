@@ -19,7 +19,7 @@ import UIKit
 /// protection: its Secure Enclave key signs every download request and names the device), and
 /// each viewer has a device limit. One quality is downloaded: the tallest at or
 /// under `maxHeight` (720 by default), with its audio and captions. The licence is fetched first,
-/// so a refusal costs no bandwidth.
+/// so a refused download uses no bandwidth.
 ///
 /// The licence counts from the download (or the last renewal), played or not. While the phone is
 /// online, the SDK renews it by itself, with a token that allows downloads and is for the
@@ -372,7 +372,7 @@ public final class WolvyDownloads: NSObject {
             }
             let identifier = try await keyIdentifier(master: master, masterUrl: playlist, variant: variant)
 
-            // The licence first: a refusal costs no bandwidth.
+            // The licence first: a refused download uses no bandwidth.
             let key = try await fetchKey(identifier: identifier, data: asked.data)
             let captions = await fetchCaptions(asked.video, asked.data)
 
@@ -561,7 +561,7 @@ public final class WolvyDownloads: NSObject {
         do {
             let video = try WolvyVideo(videoId: r.videoId, accountId: r.accountId, viewerToken: token)
             let a = try await ask(video, .init(purpose: "download", height: nil, downloadId: r.downloadId), viewerId: Self.viewerId(of: r))
-            // The licence first, as for a new download: a refusal costs no bandwidth.
+            // The licence first, as for a new download: a refused download uses no bandwidth.
             let key: Data? = FileManager.default.fileExists(atPath: Self.keyFile(r.videoId).path)
                 ? nil : try await fetchKey(identifier: r.keyIdentifier, data: a.data)
             guard let current = store.get(r.videoId), current.downloadId == r.downloadId, current.isActive else { return }
