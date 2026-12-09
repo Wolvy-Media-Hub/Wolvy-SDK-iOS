@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.1
+
+Fixes. Nothing in the public API changes.
+
+- **Downloads never run twice.** Retry tapped twice, or `resume()` called at launch before the downloads still running in the background were found again, could start a second download of the same video that pause and remove did not reach. A restart now runs once, and `download` and `resume` of an existing download wait until the running ones are found.
+- **Offline plays reach your analytics.** A play left open when the app was closed (the viewer left the app and iOS ended it later) is now closed at the next start and reported. The play is also saved when the app goes to the background. Each play counts only the seconds watched in it, so a replay after the end no longer repeats the earlier count.
+- **Plays are reported on Wolvy's clock**, so a phone whose clock is wrong no longer loses them.
+- **Reports:** one at a time (`removeAll()` sends one, not one per download); each account's report goes on when another's can't be sent; and a request stays under 240,000 bytes, so a phone with many unsent plays is no longer refused every time.
+- **An ended download that can't be renewed streams while online.** With a streaming token (no `allow_download`), or when Wolvy refuses the renewal, the video now streams with the token it was loaded with instead of asking to connect to the internet. Offline, nothing changes.
+- **A token's `dl` counts only as Wolvy reads it:** `true` or a whole number of days from 1 to 30. Any other value is no download right, so it is never sent for a renewal (which would revoke the download).
+- `list()` is newest first, as on Android.
+- `retry()` loads the way the last `load` asked (`preferDownload` kept).
+- While streaming, one failure starts one recovery: a second signal of the same error no longer fetches the playback data twice, and nothing plays after the player has failed.
+- **App protection:** after a reinstall the app proves itself at once with a new key, instead of playing unproven the first time. A busy or rate-limited answer is tried again after 30 seconds instead of 10 minutes. A device that fails Wolvy's security checks gets `device_not_supported`, as on Android.
+- Docs: a viewer token is for one video and one viewer; one complete list of download failure reasons; when offline plays are sent.
+
 ## 1.0.0
 
 - **The first stable release.** From here the public API follows semantic versioning: nothing breaks before 2.0.0.

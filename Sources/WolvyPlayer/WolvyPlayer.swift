@@ -18,7 +18,7 @@ import UIKit
 @MainActor
 public final class WolvyPlayer: NSObject {
     /// This SDK's version, sent to Wolvy as `X-Wolvy-SDK: wolvy-ios/<version>`.
-    public nonisolated static let sdkVersion = "1.0.0"
+    public nonisolated static let sdkVersion = "1.0.1"
 
     let avPlayer = AVPlayer()
     private let source: WolvyPlaybackSource
