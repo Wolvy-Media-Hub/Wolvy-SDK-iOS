@@ -98,6 +98,12 @@ final class OfflineRulesTests: XCTestCase {
         XCTAssertFalse(TokenClaims.allowsDownload(token(payload: #"{"vid":"a","dl":false}"#)))
         XCTAssertFalse(TokenClaims.allowsDownload(token(payload: #"{"vid":"a","dl":0}"#)))
         XCTAssertFalse(TokenClaims.allowsDownload(token(payload: #"{"vid":"a"}"#)))
+        // Wolvy's rule: true, or a whole number of days from 1 to 30. Anything else is no right.
+        XCTAssertTrue(TokenClaims.allowsDownload(token(payload: #"{"vid":"a","dl":1}"#)))
+        XCTAssertTrue(TokenClaims.allowsDownload(token(payload: #"{"vid":"a","dl":30}"#)))
+        for refused in ["31", "45", "1.5", "-1", "1e300", "\"5\"", "null", "[1]"] {
+            XCTAssertFalse(TokenClaims.allowsDownload(token(payload: #"{"vid":"a","dl":"# + refused + "}")), refused)
+        }
         XCTAssertFalse(TokenClaims.allowsDownload("not a token"))
         XCTAssertFalse(TokenClaims.allowsDownload(""))
         XCTAssertEqual(TokenClaims.expiresAt(token(payload: #"{"exp":1800000000}"#)), 1_800_000_000)

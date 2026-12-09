@@ -168,14 +168,16 @@ enum TokenClaims {
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
-    /// Whether a viewer token allows downloads (claim `dl`: true, or a number of days). A renewal
-    /// with a token without it would revoke the download, so the SDK never sends one.
+    /// Whether a viewer token allows downloads, by Wolvy's rule for the claim `dl`: `true`, or a
+    /// whole number of days from 1 to 30. Anything else is no right to download, and a renewal
+    /// with such a token would revoke the download, so the SDK never sends one.
     static func allowsDownload(_ viewerToken: String) -> Bool {
         guard let dl = payload(viewerToken)?["dl"] else { return false }
         if let n = dl as? NSNumber {
             // JSON true arrives as an NSNumber too: tell a boolean from a number of days.
             if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue }
-            return n.doubleValue >= 1
+            let days = n.doubleValue
+            return days.rounded(.towardZero) == days && (1 ... 30).contains(days)
         }
         return false
     }
