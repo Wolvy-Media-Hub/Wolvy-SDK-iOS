@@ -120,6 +120,18 @@ final class OfflineStore {
         return r
     }
 
+    /// Closes every play still open. At start, a play left open belongs to a run that ended (the
+    /// app was closed, or iOS ended it, while a downloaded video played): it is over, and can be
+    /// reported with what was saved of it.
+    func closeOpenPlays() {
+        var changed = false
+        for i in records.indices where records[i].plays.contains(where: \.open) {
+            for j in records[i].plays.indices { records[i].plays[j].open = false }
+            changed = true
+        }
+        if changed { save() }
+    }
+
     /// Changes the record of `record`'s video and download in place and saves. Returns the
     /// changed record, or nil when it is no longer kept (removed, or replaced by a new download).
     @discardableResult

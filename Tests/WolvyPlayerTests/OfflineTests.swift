@@ -98,6 +98,12 @@ final class OfflineRulesTests: XCTestCase {
         XCTAssertFalse(TokenClaims.allowsDownload(token(payload: #"{"vid":"a","dl":false}"#)))
         XCTAssertFalse(TokenClaims.allowsDownload(token(payload: #"{"vid":"a","dl":0}"#)))
         XCTAssertFalse(TokenClaims.allowsDownload(token(payload: #"{"vid":"a"}"#)))
+        // Wolvy's rule: true, or a whole number of days from 1 to 30. Anything else is no right.
+        XCTAssertTrue(TokenClaims.allowsDownload(token(payload: #"{"vid":"a","dl":1}"#)))
+        XCTAssertTrue(TokenClaims.allowsDownload(token(payload: #"{"vid":"a","dl":30}"#)))
+        for refused in ["31", "45", "1.5", "-1", "1e300", "\"5\"", "null", "[1]"] {
+            XCTAssertFalse(TokenClaims.allowsDownload(token(payload: #"{"vid":"a","dl":"# + refused + "}")), refused)
+        }
         XCTAssertFalse(TokenClaims.allowsDownload("not a token"))
         XCTAssertFalse(TokenClaims.allowsDownload(""))
         XCTAssertEqual(TokenClaims.expiresAt(token(payload: #"{"exp":1800000000}"#)), 1_800_000_000)
@@ -199,13 +205,13 @@ final class OfflineAnswerTests: XCTestCase {
 }
 
 func offlineRecord(_ id: String, downloadId: Int64, status: String = OfflineRecord.active, meta: String = "{}",
-                   done: Bool = true, taskId: Int? = nil) -> OfflineRecord {
-    var r = OfflineRecord(videoId: id, accountId: 33, viewerToken: "t", downloadId: downloadId, reportKey: "k", seconds: 86_400,
+                   done: Bool = true, taskId: Int? = nil, accountId: Int64 = 33, createdAt: Int64 = 1000) -> OfflineRecord {
+    var r = OfflineRecord(videoId: id, accountId: accountId, viewerToken: "t", downloadId: downloadId, reportKey: "k", seconds: 86_400,
                           licensedAt: 1000, expiresAt: 87_400, tier: "HD", height: 720, bandwidth: 2_400_000, title: "T",
                           keyIdentifier: "skd://\(id)", serverId: "25001", location: "Library/x.movpkg", done: done, bytes: 10,
                           paused: false, failure: nil, meta: Data(meta.utf8), status: status, reason: nil,
                           plays: [OfflinePlay(id: "p1", startedAt: 1, seconds: 2, position: 3, open: true)],
-                          captionLanguages: ["en"], createdAt: 1000)
+                          captionLanguages: ["en"], createdAt: createdAt)
     r.taskId = taskId
     return r
 }
@@ -267,6 +273,72 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertEqual(again.all().count, 2)
         again.drop(deleted)
         XCTAssertEqual(OfflineStore(dir: dir).all().map(\.downloadId), [2])
+    }
+
+    @MainActor
+    func testPlaysLeftOpenByAnEndedRunAreClosedAtStart() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // The app was closed while a downloaded video played: its play is still open.
+        let store = OfflineStore(dir: dir)
+        var r = record("a", downloadId: 1)
+        r.plays.append(OfflinePlay(id: "p2", startedAt: 5, seconds: 40, position: 41, open: false))
+        store.put(r)
+        store.put(record("b", downloadId: 2))
+        XCTAssertEqual(store.all().flatMap(\.plays).filter(\.open).count, 2)
+
+        let next = OfflineStore(dir: dir)
+        next.closeOpenPlays()
+        XCTAssertTrue(OfflineStore(dir: dir).all().flatMap(\.plays).allSatisfy { !$0.open })
+        XCTAssertEqual(next.get("a")?.plays.map(\.seconds), [2, 40])
+    }
+}
+
+/// Each play of a downloaded copy counts its own seconds, and is saved as it goes.
+final class OfflinePlayRecorderTests: XCTestCase {
+    @MainActor
+    func testEachPlayCountsItsOwnSecondsFromItsStart() {
+        let started = Box<[String]>([])
+        let saved = Box<[(id: String, seconds: Int, position: Int, ended: Bool)]>([])
+        let recorder = OfflinePlayRecorder(start: { video in started.value.append(video); return "p\(started.value.count)" },
+                                           save: { _, id, seconds, position, ended in saved.value.append((id, seconds, position, ended)) })
+        var now = 100.0
+        func play(from: Double, to: Double) {
+            var t = from
+            while t < to {
+                recorder.tick(videoId: "v", playing: true, position: t, duration: 600, now: now)
+                t += 0.25
+                now += 0.25
+            }
+        }
+        // Nothing starts while the copy is loaded but not playing.
+        recorder.tick(videoId: "v", playing: false, position: 0, duration: 600, now: now)
+        XCTAssertTrue(started.value.isEmpty)
+
+        // 600 s watched to the end, then a replay of the first 20 s: a new play of 20 s, not 600.
+        play(from: 0, to: 600)
+        recorder.close(position: 600)
+        play(from: 0, to: 20)
+        recorder.close(position: 20)
+        recorder.close(position: 20) // nothing open any more
+        XCTAssertEqual(started.value, ["v", "v"])
+        let closed = saved.value.filter(\.ended)
+        XCTAssertEqual(closed.map(\.id), ["p1", "p2"])
+        XCTAssertEqual(closed.map(\.seconds), [600, 20])
+
+        // Saved every 15 s while it plays, and when the app goes to the background (left open).
+        let first = saved.value.filter { $0.id == "p1" && !$0.ended }
+        XCTAssertEqual(first.first?.seconds, 16) // seconds 0 to 15
+        XCTAssertEqual(first.count, 39)
+        play(from: 100, to: 105)
+        recorder.saveNow(position: 105)
+        XCTAssertEqual(saved.value.last?.id, "p3")
+        XCTAssertEqual(saved.value.last?.ended, false)
+        XCTAssertEqual(saved.value.last?.seconds, 5)
+        play(from: 105, to: 106)
+        XCTAssertEqual(started.value.count, 3) // the same play goes on
     }
 }
 
@@ -592,6 +664,212 @@ final class DownloadViewerTests: XCTestCase {
     }
 
     @MainActor
+    func testAnEndedDownloadThatIsNotRenewedStreamsWhileOnline() async throws {
+        let id = "test-ended-stream"
+        try await withStore(id) { downloads in
+            let before = downloads.source
+            let media = WolvyDownloads.mediaUrl("Library/\(id).movpkg")
+            defer {
+                downloads.source = before
+                downloads.networkOverride = nil
+                try? FileManager.default.removeItem(at: media)
+            }
+            downloads.source = stubbedSource()
+            let sent = stub(403, ["status": "error", "code": "download_not_allowed"])
+            var r = record(id, downloadId: 30) // complete, its kept token allows nothing
+            r.location = "Library/\(id).movpkg"
+            r.expiresAt = 1000                 // the licence has ended
+            downloads.store.put(r)
+            try touch(media)
+            try touch(WolvyDownloads.keyFile(id))
+            let streaming = try WolvyVideo(videoId: id, accountId: 33, viewerToken: token(payload: #"{"vid":"student-1","exp":4102444800}"#))
+
+            // Online with a streaming token only: no renewal can be asked for, so it streams.
+            downloads.networkOverride = true
+            let noToken = await downloads.openLocal(streaming)
+            guard case .stream? = noToken else { return XCTFail("\(String(describing: noToken))") }
+            XCTAssertTrue(sent.value.isEmpty)
+            // Online, and Wolvy refuses the renewal: it streams.
+            let refused = await downloads.openLocal(try WolvyVideo(videoId: id, accountId: 33, viewerToken: mine))
+            guard case .stream? = refused else { return XCTFail("\(String(describing: refused))") }
+            XCTAssertEqual(sent.value.count, 1)
+            // The same when FairPlay refuses the stored key while it plays.
+            let whilePlaying = await downloads.afterLocalLicenceError(streaming)
+            guard case .stream = whilePlaying else { return XCTFail("\(String(describing: whilePlaying))") }
+            XCTAssertEqual(downloads.store.get(id)?.isActive, true) // kept for when it can be renewed
+
+            // Offline: the stored key is tried, then "connect to the internet".
+            downloads.networkOverride = false
+            let offline = await downloads.openLocal(streaming)
+            guard case .play? = offline else { return XCTFail("\(String(describing: offline))") }
+            let ended = await downloads.afterLocalLicenceError(streaming)
+            guard case let .failed(error) = ended else { return XCTFail("\(String(describing: ended))") }
+            XCTAssertEqual(error.reason, "download_expired")
+
+            // Online, and Wolvy answers that the download was revoked: it streams too.
+            downloads.networkOverride = true
+            _ = stub(403, ["status": "error", "code": "download_revoked"])
+            let revoked = await downloads.openLocal(try WolvyVideo(videoId: id, accountId: 33, viewerToken: mine))
+            guard case .stream? = revoked else { return XCTFail("\(String(describing: revoked))") }
+        }
+    }
+
+    @MainActor
+    func testARestartUnderWayIsNotStartedTwice() async throws {
+        let id = "test-restart-twice"
+        try await withStore(id) { downloads in
+            let before = downloads.source
+            defer { downloads.source = before }
+            downloads.source = stubbedSource()
+            let sent = stub(200, grant(9))
+            var r = record(id, downloadId: 9, done: false, kept: mine)
+            r.location = nil
+            r.failure = "network"
+            downloads.store.put(r)
+            try? FileManager.default.removeItem(at: WolvyDownloads.keyFile(id))
+
+            // Retry tapped twice within the round trip: one request, so at most one task.
+            async let first: Void = downloads.restartNow(r, hint: nil)
+            async let second: Void = downloads.restartNow(r, hint: nil)
+            _ = await (first, second)
+            XCTAssertEqual(sent.value.count, 1)
+            // Once it is over, the download can be restarted again.
+            await downloads.restartNow(try XCTUnwrap(downloads.store.get(id)), hint: nil)
+            XCTAssertEqual(sent.value.count, 2)
+        }
+    }
+
+    /// A download with `count` ended plays.
+    private func played(_ id: String, downloadId: Int64, plays count: Int, accountId: Int64 = 33) -> OfflineRecord {
+        var r = offlineRecord(id, downloadId: downloadId, meta: meta, accountId: accountId)
+        r.plays = (0 ..< count).map { i in
+            OfflinePlay(id: UUID().uuidString.lowercased(), startedAt: 1_795_000_000 + Int64(i), seconds: 600, position: 601, open: false)
+        }
+        return r
+    }
+
+    func testAReportIsCutIntoRequestsWolvyTakes() throws {
+        // Many downloads with the most plays each: cut by size, every body under the limit.
+        let big = (0 ..< 60).map { played("v\($0)", downloadId: Int64($0 + 1), plays: 250) }
+        let chunks = WolvyDownloads.reportChunks(account: 33, big.map { WolvyDownloads.reportItem($0, clockOffset: 0) })
+        XCTAssertGreaterThan(chunks.count, 2)
+        XCTAssertEqual(chunks.flatMap { $0.map(\.record.downloadId) }, Array(Int64(1) ... 60))
+        for chunk in chunks {
+            XCTAssertLessThanOrEqual(chunk.count, OfflineRules.syncMaxDownloads)
+            XCTAssertTrue(chunk.allSatisfy { $0.plays.count == OfflineRules.syncMaxPlays })
+            let body = try JSONSerialization.data(withJSONObject: WolvyDownloads.reportBody(33, chunk))
+            XCTAssertLessThan(body.count, OfflineRules.syncMaxBytes)
+        }
+        // A request filled to the limit: the next download goes in the next one.
+        let first = try JSONSerialization.data(withJSONObject: WolvyDownloads.reportBody(33, chunks[0] + [chunks[1][0]]))
+        XCTAssertGreaterThanOrEqual(first.count, OfflineRules.syncMaxBytes)
+        // Small entries: 50 a request.
+        let small = (0 ..< 120).map { played("s\($0)", downloadId: Int64($0 + 1), plays: 0) }
+        XCTAssertEqual(WolvyDownloads.reportChunks(account: 33, small.map { WolvyDownloads.reportItem($0, clockOffset: 0) }).map(\.count), [50, 50, 20])
+    }
+
+    func testPlaysAreReportedOnWolvysClock() throws {
+        // A phone 15 minutes behind Wolvy recorded the play by its own clock.
+        var r = played("v", downloadId: 12, plays: 0)
+        r.plays = [OfflinePlay(id: "3f1c2a9e-0000-4000-8000-000000000001", startedAt: 1_765_180_800, seconds: 95, position: 120, open: false)]
+        let item = WolvyDownloads.reportItem(r, clockOffset: 900)
+        let sent = try XCTUnwrap((item.entry["plays"] as? [[String: Any]])?.first)
+        XCTAssertEqual((sent["started_at"] as? NSNumber)?.int64Value, 1_765_181_700)
+        let moved = OfflinePlay(id: r.plays[0].id, startedAt: 1_765_181_700, seconds: 95, position: 120, open: false)
+        XCTAssertEqual(item.entry["sig"] as? String,
+                       OfflineRules.signature(reportKey: r.reportKey, message: OfflineRules.syncMessage(downloadId: 12, deleted: false, plays: [moved])))
+        // The answer settles the plays as they are kept on the phone.
+        XCTAssertEqual(item.plays, r.plays)
+        XCTAssertEqual(OfflineRules.onServerClock(r.plays, offset: -3_600).first?.startedAt, 1_765_177_200)
+        XCTAssertEqual(OfflineRules.onServerClock(r.plays, offset: 0), r.plays)
+        XCTAssertEqual(OfflineRules.onServerClock([OfflinePlay(id: "x", startedAt: .max, seconds: 1, position: 1, open: false)], offset: 5).first?.startedAt, .max)
+    }
+
+    @MainActor
+    func testOneAccountsFailedReportLeavesTheOthersToGoOn() async throws {
+        let downloads = WolvyDownloads.shared
+        let before = downloads.source
+        let a = played("test-report-a", downloadId: 21, plays: 1, accountId: 33)
+        let b = played("test-report-b", downloadId: 22, plays: 1, accountId: 44)
+        defer {
+            downloads.source = before
+            for r in downloads.store.all() where [a.videoId, b.videoId].contains(r.videoId) { downloads.store.drop(r) }
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        let wolvy = FakeWolvy()
+        wolvy.now = 1_795_288_000 - 900 // the phone is 15 minutes behind Wolvy
+        wolvy.answers = [FakeWolvy.setUp, FakeWolvy.key, FakeWolvy.setUp, FakeWolvy.key]
+        downloads.source = WolvyAppRenderVideoSource(appId: "net.wolvy.test", sdk: "wolvy-ios/1.0.1", apiBase: URL(string: "https://wolvy.invalid/api")!,
+                                                     session: URLSession(configuration: config), attestor: wolvy.attestor(FakeAttest(), MemoryStore()),
+                                                     clock: { 1_795_288_000 })
+        downloads.store.put(a)
+        downloads.store.put(b)
+        // Account 33's report is refused; account 44's is taken.
+        let accounts = Box<[Int64]>([])
+        let starts = Box<[Int64]>([])
+        StubProtocol.handler = { _ in
+            let body = (try? JSONSerialization.jsonObject(with: Data((StubProtocol.lastBody ?? "").utf8))) as? [String: Any]
+            let account = (body?["user_id"] as? NSNumber)?.int64Value ?? 0
+            accounts.value.append(account)
+            let downloads = body?["downloads"] as? [[String: Any]] ?? []
+            starts.value += downloads.flatMap { ($0["plays"] as? [[String: Any]] ?? []).compactMap { ($0["started_at"] as? NSNumber)?.int64Value } }
+            if account == 33 { return (503, try JSONSerialization.data(withJSONObject: ["status": "error", "code": "not_available"])) }
+            return (200, try JSONSerialization.data(withJSONObject: ["status": "success", "downloads": [["result": "ok", "state": "active"]]]))
+        }
+        await downloads.report([a, b])
+        XCTAssertEqual(accounts.value, [33, 44])
+        XCTAssertEqual(starts.value, [1_795_000_900, 1_795_000_900]) // on Wolvy's clock
+        XCTAssertEqual(downloads.store.get(a.videoId)?.plays.count, 1) // kept for the next report
+        XCTAssertEqual(downloads.store.get(b.videoId)?.plays.count, 0) // reported
+    }
+
+    @MainActor
+    func testTheListIsNewestFirst() {
+        let downloads = WolvyDownloads.shared
+        let ids = ["test-list-old", "test-list-new", "test-list-mid"]
+        defer { for r in downloads.store.all() where ids.contains(r.videoId) { downloads.store.drop(r) } }
+        for (i, created) in [1_000, 3_000, 2_000].enumerated() {
+            downloads.store.put(offlineRecord(ids[i], downloadId: Int64(40 + i), meta: meta, createdAt: Int64(created)))
+        }
+        XCTAssertEqual(downloads.list().map(\.videoId).filter { ids.contains($0) }, ["test-list-new", "test-list-mid", "test-list-old"])
+    }
+
+    func testManyRemovesMakeOneReport() {
+        var upkeep = Upkeep()
+        // removeAll() of five downloads: the first remove starts a maintenance, the others join it.
+        XCTAssertTrue(upkeep.request())
+        for _ in 0 ..< 4 { XCTAssertFalse(upkeep.request()) }
+        upkeep.begin()
+        XCTAssertFalse(upkeep.end())
+        XCTAssertEqual(upkeep.state, .idle)
+        // Calls while one runs: one more after it, then none.
+        XCTAssertTrue(upkeep.request())
+        upkeep.begin()
+        XCTAssertFalse(upkeep.request())
+        XCTAssertFalse(upkeep.request())
+        XCTAssertTrue(upkeep.end())
+        upkeep.begin()
+        XCTAssertFalse(upkeep.end())
+        XCTAssertTrue(upkeep.request())
+    }
+
+    @MainActor
+    func testCallsThatContinueADownloadWaitForTheSessionsTasks() {
+        let gate = StartGate()
+        var ran: [Int] = []
+        gate.run { ran.append(1) }
+        gate.run { ran.append(2) }
+        XCTAssertTrue(ran.isEmpty)
+        XCTAssertFalse(gate.isOpen)
+        gate.open()
+        XCTAssertEqual(ran, [1, 2])
+        gate.run { ran.append(3) }
+        gate.open()
+        XCTAssertEqual(ran, [1, 2, 3])
+    }
+
+    @MainActor
     func testAnotherViewersTokenNeitherRestartsNorRenewsNorRevokes() async throws {
         let id = "test-other-viewer"
         try await withStore(id) { downloads in
@@ -642,7 +920,7 @@ final class DownloadViewerTests: XCTestCase {
             downloads.tokenProvider = { _ in asked.value += 1; return other }
             downloads.store.put(record(id, downloadId: 8, done: false, kept: mine))
             let renewal = await downloads.renew(id, hint: nil, force: true)
-            XCTAssertEqual(renewal, .failed)
+            XCTAssertEqual(renewal, .refused)
             XCTAssertEqual(asked.value, 1)
             XCTAssertEqual(sent.value.count, 1) // their token was not sent
             XCTAssertTrue(sent.value.first?.contains("purpose=renew&download_id=8") == true)

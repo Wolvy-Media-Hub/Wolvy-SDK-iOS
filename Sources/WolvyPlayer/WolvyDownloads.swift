@@ -93,10 +93,19 @@ public final class WolvyDownloads: NSObject {
     private var lastEmitted: [String: (Double, Int64)] = [:]
     private var progressTimer: Timer?
     private var renewals: [String: Task<Renewal, Never>] = [:]
+    /// The restarts under way: the download id each video's restart is for. A second restart of
+    /// the same download while one runs (Retry tapped twice) would start a second task.
+    private var restarting: [String: Int64] = [:]
+    /// Opens once the background session's tasks from earlier runs are adopted. Calls that continue
+    /// a download wait for it: before, a task still running would not be found and a second started.
+    let started = StartGate()
     private var listeners: [WeakDownloadListener] = []
     private let monitor = NWPathMonitor()
+    /// Tests set it; nil reads the network.
+    var networkOverride: Bool?
     private var wasOnline = false
     private var lastMaintenance = -TimeInterval.infinity
+    private var upkeep = Upkeep()
     private var backgroundCompletion: (() -> Void)?
     private let userAgent: String
 
@@ -107,6 +116,8 @@ public final class WolvyDownloads: NSObject {
         UserDefaults.standard.removeObject(forKey: Self.oldInstallIdKey)
         userAgent = "wolvy-ios/\(WolvyPlayer.sdkVersion) (iOS \(UIDevice.current.systemVersion); \(Bundle.main.bundleIdentifier ?? "app"))"
         super.init()
+        // A play still open belongs to a run that ended: it is over, and goes with the next report.
+        store.closeOpenPlays()
         let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
         config.sessionSendsLaunchEvents = true
         downloadSession = AVAssetDownloadURLSession(configuration: config, assetDownloadDelegate: self, delegateQueue: .main)
@@ -155,6 +166,10 @@ public final class WolvyDownloads: NSObject {
         guard preparing[id] == nil else { return }
         if let r = store.get(id) {
             if Self.continues(r, with: video) {
+                guard started.isOpen else {
+                    started.run { [weak self] in try? self?.download(video, maxHeight: maxHeight) }
+                    return
+                }
                 continueDownload(r, video)
                 return
             }
@@ -185,6 +200,10 @@ public final class WolvyDownloads: NSObject {
 
     /// Resumes a paused download (or restarts a failed one).
     public func resume(_ videoId: String) {
+        guard started.isOpen else {
+            started.run { [weak self] in self?.resume(videoId) }
+            return
+        }
         guard let r = store.get(videoId), r.isActive, !r.done else { return }
         guard let updated = store.update(r, { $0.paused = false; $0.failure = nil }) else { return }
         if let task = tasks[videoId] {
@@ -250,9 +269,10 @@ public final class WolvyDownloads: NSObject {
         providerGeneration &+= 1
     }
 
-    /// Every download on the phone, those being prepared first.
+    /// Every download on the phone, newest first (those being prepared before the others).
     public func list() -> [WolvyDownload] {
-        preparing.downloads + store.downloads().filter { preparing[$0.videoId] == nil }.map(snapshot)
+        let kept = store.downloads().filter { preparing[$0.videoId] == nil }.sorted { $0.createdAt > $1.createdAt }
+        return preparing.downloads + kept.map(snapshot)
     }
 
     /// One download, or nil.
@@ -260,9 +280,10 @@ public final class WolvyDownloads: NSObject {
         preparing[videoId] ?? store.get(videoId).map(snapshot)
     }
 
-    /// Sends the plays of downloaded videos to Wolvy, learns of revoked downloads (and deletes
+    /// Sends the ended plays of downloaded videos to Wolvy, learns of revoked downloads (and deletes
     /// them), and renews licences that are due. The SDK does this by itself at start, when the
-    /// network comes back and after each play; call it when the app comes to the front if you like.
+    /// network comes back and when a play of a downloaded video ends; call it when the app comes to
+    /// the front if you like.
     public func sync() {
         maintain(force: true)
     }
@@ -359,7 +380,7 @@ public final class WolvyDownloads: NSObject {
             // and captions' places are the video's: only the prepare that holds the video writes them.
             guard preparing.owns(id, mark) else {
                 // remove() was called while it was being prepared (and maybe a new download of the
-                // video began): leave the video's files alone, and tell Wolvy the row it opened is gone.
+                // video began): leave the video's files alone, and tell Wolvy the download it opened is gone.
                 store.put(failedRow(video, asked))
                 maintain(force: true)
                 return
@@ -383,7 +404,7 @@ public final class WolvyDownloads: NSObject {
         } catch {
             let failure = toError(error)
             NSLog("[WolvyPlayer] download %@: %@", id, failure.description)
-            // Wolvy holds a slot for the row it opened: tell it the download is gone.
+            // Wolvy counts the download it opened against the viewer's devices: tell it the download is gone.
             if let a = granted {
                 store.put(failedRow(video, a))
                 maintain(force: true)
@@ -398,7 +419,7 @@ public final class WolvyDownloads: NSObject {
         }
     }
 
-    /// A deleted record for a row Wolvy opened but the phone never used: its report frees the slot.
+    /// A deleted record for a download Wolvy opened but the phone never used: its report frees the viewer's device.
     private func failedRow(_ video: WolvyVideo, _ a: Asked) -> OfflineRecord {
         OfflineRecord(videoId: video.videoId, accountId: video.accountId, viewerToken: a.video.viewerToken,
                       downloadId: a.grant.downloadId, reportKey: a.grant.reportKey, seconds: 0, licensedAt: 0, expiresAt: 0,
@@ -470,6 +491,8 @@ public final class WolvyDownloads: NSObject {
         // The record names its task, so the task's events find it even before the background
         // session's tasks are adopted at the next launch.
         let tracked = store.update(record) { $0.taskId = task.taskIdentifier } ?? record
+        // A task the video still has would download it a second time, and pause or remove would not reach it.
+        if let old = tasks[tracked.videoId], old !== task { old.cancel() }
         tasks[tracked.videoId] = task
         progress[tracked.videoId] = 0
         liveBytes[tracked.videoId] = 0
@@ -521,13 +544,16 @@ public final class WolvyDownloads: NSObject {
     }
 
     /// A failed or lost download starts over: the CDN token is in the playlist's path, so a fresh
-    /// one (`download` with the row: the licence keeps its end) and a new task from the start. A
+    /// one (`download` with the record: the licence keeps its end) and a new task from the start. A
     /// key that went missing is fetched again first, so the copy plays when it is done.
     private func restart(_ r: OfflineRecord, hint: String?) {
         Task { await restartNow(r, hint: hint) }
     }
 
     func restartNow(_ r: OfflineRecord, hint: String?) async {
+        guard restarting[r.videoId] != r.downloadId else { return }
+        restarting[r.videoId] = r.downloadId
+        defer { if restarting[r.videoId] == r.downloadId { restarting[r.videoId] = nil } }
         guard let token = await pickToken(r, hint: hint) else {
             if let failed = store.update(r, { $0.failure = "viewer_token_required" }) { emitFailed(snapshot(failed), Self.viewerTokenNeeded) }
             return
@@ -567,7 +593,8 @@ public final class WolvyDownloads: NSObject {
 
     // MARK: - Renewal
 
-    enum Renewal { case renewed, notDue, noToken, revoked, failed }
+    /// `failed`: the network, or Wolvy busy; `refused`: Wolvy refused it for another reason.
+    enum Renewal { case renewed, notDue, noToken, revoked, failed, refused }
 
     /// Renews the licence of `videoId` if more than half of it is used (or `force`): a fresh key
     /// with no new download. `hint` is a viewer token to
@@ -609,7 +636,7 @@ public final class WolvyDownloads: NSObject {
                 return .revoked
             }
             NSLog("[WolvyPlayer] download %@: not renewed now (%@)", videoId, e.reason ?? "?")
-            return .failed
+            return e.code == .networkError ? .failed : .refused
         }
     }
 
@@ -663,7 +690,7 @@ public final class WolvyDownloads: NSObject {
 
     // MARK: - The report: plays and deletions
 
-    private func online() -> Bool { monitor.currentPath.status == .satisfied }
+    private func online() -> Bool { networkOverride ?? (monitor.currentPath.status == .satisfied) }
 
     private func onNetwork(_ online: Bool) {
         defer { wasOnline = online }
@@ -675,7 +702,13 @@ public final class WolvyDownloads: NSObject {
         let t = ProcessInfo.processInfo.systemUptime
         if !force && t - lastMaintenance < Self.maintenanceGap { return }
         lastMaintenance = t
-        Task { await maintainNow() }
+        guard upkeep.request() else { return }
+        Task {
+            repeat {
+                upkeep.begin()
+                await maintainNow()
+            } while upkeep.end()
+        }
     }
 
     private func maintainNow() async {
@@ -685,37 +718,90 @@ public final class WolvyDownloads: NSObject {
         }
     }
 
-    /// Sends ended plays and deletions to Wolvy, signed per download with its report key. A play is stored once even if sent twice; a deletion frees the viewer's device slot.
-    /// Every active download is in it, with or without plays: the answer gives each one's state,
-    /// so a revocation reaches the phone the next time it is online, not only at the next renewal.
-    private func report() async {
-        let due = store.all().filter { r in r.status != OfflineRecord.revoked || r.plays.contains { !$0.open } }
+    /// Sends ended plays and deletions to Wolvy, signed per download with its report key. A play
+    /// is stored once even if sent twice; a deletion frees the viewer's device. Every active
+    /// download is in it, with or without plays: the answer gives each one's state, so a
+    /// revocation reaches the phone the next time it is online, not only at the next renewal.
+    func report() async {
+        await report(store.all().filter { r in r.status != OfflineRecord.revoked || r.plays.contains { !$0.open } })
+    }
+
+    /// Reports `due`, account by account, in requests Wolvy takes (``reportChunks(account:_:)``).
+    /// An account whose report can't go now (the app not proven for it, no network, a refusal)
+    /// leaves the next account's to go on.
+    func report(_ due: [OfflineRecord]) async {
         let byAccount = Dictionary(grouping: due, by: \.accountId)
-        for (account, records) in byAccount {
-            var start = 0
-            while start < records.count {
-                let chunk = Array(records[start..<min(start + OfflineRules.syncMaxDownloads, records.count)])
-                start += OfflineRules.syncMaxDownloads
-                let sent: [(OfflineRecord, [OfflinePlay])] = chunk.map { r in
-                    (r, Array(r.plays.filter { !$0.open && $0.seconds > 0 }.prefix(OfflineRules.syncMaxPlays)))
-                }
-                let entries: [[String: Any]] = sent.map { r, plays in
-                    let deleted = r.status == OfflineRecord.deleted
-                    return [
-                        "download_id": r.downloadId,
-                        "deleted": deleted,
-                        "plays": plays.map { ["id": $0.id, "started_at": $0.startedAt, "seconds": $0.seconds, "position": $0.position] },
-                        "sig": OfflineRules.signature(reportKey: r.reportKey,
-                                                      message: OfflineRules.syncMessage(downloadId: r.downloadId, deleted: deleted, plays: plays)),
-                    ]
-                }
-                guard let answer = await postReport(account, ["user_id": account, "downloads": entries]) else { return }
+        for account in byAccount.keys.sorted() {
+            // Wolvy takes reports from proven apps only, and checks when each play started by its
+            // own clock: the plays are moved to it with the app key's clock offset.
+            guard let offset = await source.clockOffset(accountId: account) else {
+                NSLog("[WolvyPlayer] downloads: report not sent now (the app is not verified)")
+                continue
+            }
+            let items = (byAccount[account] ?? []).map { Self.reportItem($0, clockOffset: offset) }
+            for chunk in Self.reportChunks(account: account, items) {
+                guard let answer = await postReport(account, Self.reportBody(account, chunk)) else { break }
                 let results = answer["downloads"] as? [[String: Any]] ?? []
-                for (i, item) in sent.enumerated() where i < results.count {
-                    settle(item.0, plays: item.1, result: results[i])
+                for (i, item) in chunk.enumerated() where i < results.count {
+                    settle(item.record, plays: item.plays, result: results[i])
                 }
             }
         }
+    }
+
+    /// One download in a report: the record and plays sent (the answer settles them), and its entry.
+    struct ReportItem {
+        let record: OfflineRecord
+        let plays: [OfflinePlay]
+        let entry: [String: Any]
+        /// The entry's size as JSON, in bytes.
+        let size: Int
+    }
+
+    /// `r`'s entry: its ended plays (at most ``OfflineRules/syncMaxPlays``) with their start on
+    /// Wolvy's clock (`clockOffset`: Wolvy's time minus the phone's), whether it was deleted, and
+    /// the signature by its report key.
+    nonisolated static func reportItem(_ r: OfflineRecord, clockOffset: Int64) -> ReportItem {
+        let plays = Array(r.plays.filter { !$0.open && $0.seconds > 0 }.prefix(OfflineRules.syncMaxPlays))
+        let sent = OfflineRules.onServerClock(plays, offset: clockOffset)
+        let deleted = r.status == OfflineRecord.deleted
+        let entry: [String: Any] = [
+            "download_id": r.downloadId,
+            "deleted": deleted,
+            "plays": sent.map { ["id": $0.id, "started_at": $0.startedAt, "seconds": $0.seconds, "position": $0.position] },
+            "sig": OfflineRules.signature(reportKey: r.reportKey,
+                                          message: OfflineRules.syncMessage(downloadId: r.downloadId, deleted: deleted, plays: sent)),
+        ]
+        return ReportItem(record: r, plays: plays, entry: entry, size: jsonSize(entry))
+    }
+
+    nonisolated static func reportBody(_ account: Int64, _ items: [ReportItem]) -> [String: Any] {
+        ["user_id": account, "downloads": items.map(\.entry)]
+    }
+
+    /// `items` in the requests Wolvy takes: at most ``OfflineRules/syncMaxDownloads`` downloads
+    /// each, and a body under ``OfflineRules/syncMaxBytes``.
+    nonisolated static func reportChunks(account: Int64, _ items: [ReportItem]) -> [[ReportItem]] {
+        let empty = jsonSize(reportBody(account, []))
+        var chunks: [[ReportItem]] = []
+        var current: [ReportItem] = []
+        var size = empty
+        for item in items {
+            // The body grows by the entry, and the comma before it.
+            if !current.isEmpty, current.count >= OfflineRules.syncMaxDownloads || size + 1 + item.size >= OfflineRules.syncMaxBytes {
+                chunks.append(current)
+                current = []
+                size = empty
+            }
+            size += (current.isEmpty ? 0 : 1) + item.size
+            current.append(item)
+        }
+        if !current.isEmpty { chunks.append(current) }
+        return chunks
+    }
+
+    nonisolated private static func jsonSize(_ object: Any) -> Int {
+        (try? JSONSerialization.data(withJSONObject: object))?.count ?? 0
     }
 
     /// One signed report (purpose `sync`, with `X-Wolvy-Device`). A key Wolvy no longer takes is
@@ -779,13 +865,17 @@ public final class WolvyDownloads: NSObject {
     enum Local {
         case play(LocalCopy)
         case failed(WolvyError)
+        /// The copy's licence has ended and can't be renewed now, but the phone is online: the
+        /// video streams with `video`'s token (and fails with streaming's error if that is refused too).
+        case stream
     }
 
     /// The downloaded copy of `video`, or nil to stream. Only for the viewer it was downloaded
     /// for: `video`'s token must name that viewer (``sameViewer(_:_:)``). An ended licence is
     /// renewed first when the phone is online; one past half its life is renewed in the
-    /// background. The stored key has the last word: when the clock says ended but the phone is
-    /// offline, it is tried anyway.
+    /// background. An ended one that is not renewed while online (no token that allows downloads,
+    /// or Wolvy refused) streams instead. The stored key has the last word: when the clock says
+    /// ended but the phone is offline, it is tried anyway.
     func openLocal(_ video: WolvyVideo, assumeEnded: Bool = false) async -> Local? {
         guard let r = store.get(video.videoId), r.accountId == video.accountId, r.isActive, r.done,
               let location = r.location, Self.sameViewer(r, video) else { return nil }
@@ -804,11 +894,11 @@ public final class WolvyDownloads: NSObject {
             if assumeEnded, r.expiresAt > Self.now(), let marked = store.update(r, { $0.expiresAt = Self.now() }) {
                 emitState(snapshot(marked))
             }
-            let result: Renewal = online() ? await renew(r.videoId, hint: video.viewerToken, force: true) : .failed
-            if result == .revoked {
-                let reason = store.get(r.videoId)?.reason ?? "download_revoked"
-                return .failed(WolvyError(.playbackError, "This download was removed.", reason: reason))
-            }
+            let isOnline = online()
+            let result: Renewal = isOnline ? await renew(r.videoId, hint: video.viewerToken, force: true) : .failed
+            // Wolvy would not renew it (no token that allows downloads, refused, or the download was
+            // revoked): online, the video streams with the token passed to `load`, as on Android.
+            if isOnline, result == .noToken || result == .refused || result == .revoked { return .stream }
             if result != .renewed && assumeEnded { return .failed(Self.expiredError) }
         } else if OfflineRules.renewDue(licensedAt: r.licensedAt, seconds: r.seconds, now: Self.now()) {
             let hint = video.viewerToken
@@ -959,9 +1049,12 @@ public final class WolvyDownloads: NSObject {
         if !tasks.isEmpty { startProgressTimer() }
         // A download whose task is gone (the app was closed while it was prepared): it starts over
         // when the app calls download() or resume() again.
-        for r in store.downloads() where r.isActive && !r.done && r.failure == nil && tasks[r.videoId] == nil && preparing[r.videoId] == nil {
+        for r in store.downloads() where r.isActive && !r.done && r.failure == nil && tasks[r.videoId] == nil
+            && preparing[r.videoId] == nil && restarting[r.videoId] == nil {
             store.update(r) { $0.failure = "interrupted" }
         }
+        // The calls that waited for this go on now.
+        started.open()
         maintain(force: false)
     }
 
@@ -1088,6 +1181,57 @@ private struct OfflineAskSource: WolvyPlaybackSource {
 
     func fetch(video: WolvyVideo, sessionId: String?) async throws -> WolvyPlaybackData {
         try await base.fetchOffline(video: video, ask: ask)
+    }
+}
+
+/// One maintenance (the report, then the renewals) at a time. A call while one waits to start
+/// joins it, and a call while one runs asks for one more after it: many calls at once
+/// (``WolvyDownloads/removeAll()``) make one report, not one each.
+struct Upkeep {
+    enum State { case idle, waiting, running, runningThenAgain }
+    private(set) var state = State.idle
+
+    /// A maintenance is wanted. True when the caller must start one.
+    mutating func request() -> Bool {
+        switch state {
+        case .idle:
+            state = .waiting
+            return true
+        case .running:
+            state = .runningThenAgain
+            return false
+        case .waiting, .runningThenAgain:
+            return false
+        }
+    }
+
+    mutating func begin() { state = .running }
+
+    /// The maintenance ended. True when another is wanted.
+    mutating func end() -> Bool {
+        let again = state == .runningThenAgain
+        state = again ? .waiting : .idle
+        return again
+    }
+}
+
+/// Work that waits for one moment at start (the background session's tasks adopted), then runs
+/// in the order it came; anything after that runs at once.
+@MainActor
+final class StartGate {
+    private(set) var isOpen = false
+    private var waiting: [@MainActor () -> Void] = []
+
+    func run(_ work: @escaping @MainActor () -> Void) {
+        if isOpen { work() } else { waiting.append(work) }
+    }
+
+    func open() {
+        guard !isOpen else { return }
+        isOpen = true
+        let ready = waiting
+        waiting = []
+        for work in ready { work() }
     }
 }
 

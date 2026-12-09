@@ -183,6 +183,12 @@ public struct WolvyAppRenderVideoSource: WolvyPlaybackSource {
         return request
     }
 
+    /// Wolvy's clock minus the phone's, from the app key for `accountId`; nil when the app is not
+    /// proven for the account (Wolvy then takes no download report).
+    func clockOffset(accountId: Int64) async -> Int64? {
+        await attestor?.keyFor(accountId)?.clockOffset
+    }
+
     /// Wolvy no longer takes the app key: the next request proves the app again.
     func invalidateKey() async {
         await attestor?.invalidate()

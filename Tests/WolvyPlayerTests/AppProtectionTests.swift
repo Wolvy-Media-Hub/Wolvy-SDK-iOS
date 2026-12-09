@@ -230,6 +230,26 @@ final class AppAttestorTests: XCTestCase {
         XCTAssertEqual(store.keyId, service.attested.first?.0)
     }
 
+    func testAKeyAppleNoLongerHasIsReplacedInTheSameProof() async {
+        // A reinstall: the key id is still in the Keychain, but Apple's key is gone.
+        for shared in [false, true] {
+            let wolvy = FakeWolvy(), service = FakeAttest(), store = MemoryStore()
+            if shared { store.shared = "old-key" } else { store.keyId = "old-key" }
+            service.assertError = DCError(.invalidKey)
+            wolvy.answers = [FakeWolvy.setUp, FakeWolvy.key]
+            let k = await wolvy.attestor(service, store).keyFor(33)
+            XCTAssertEqual(k?.keyId, FakeWolvy.keyId)
+            // One challenge, used for the new key's attestation; no assertion was sent.
+            XCTAssertEqual(wolvy.calls.map(\.0), ["app_challenge", "app_attest"])
+            XCTAssertNotNil(wolvy.calls[1].1["attestation"])
+            XCTAssertNil(wolvy.calls[1].1["assertion"])
+            XCTAssertEqual(service.attested.first?.1, bound())
+            XCTAssertEqual(store.keyId, service.attested.first?.0)
+            XCTAssertNotEqual(store.keyId, "old-key")
+            XCTAssertNil(store.shared)
+        }
+    }
+
     func testAnythingButAV4AnswerIsUnproven() async {
         let v3: (Int, [String: Any]) = (200, ["status": "success", "key_id": "3.1795309600.\(String(repeating: "b", count: 32))",
                                              "key": "secret", "expires_at": 1_795_309_600, "ttl": 21_600])
@@ -309,6 +329,39 @@ final class AppAttestorTests: XCTestCase {
         let refusal = await a.refusal()
         XCTAssertEqual(refusal?.reason, "app_not_genuine")
         XCTAssertNil(store.keyId) // a refused key is not kept
+    }
+
+    func testACompromisedDeviceIsNotSupported() async {
+        let wolvy = FakeWolvy()
+        wolvy.answers = [FakeWolvy.setUp, (403, ["status": "error", "code": "device_compromised"])]
+        let a = wolvy.attestor(FakeAttest(), MemoryStore())
+        _ = await a.keyFor(33)
+        let refusal = await a.refusal()
+        XCTAssertEqual(refusal?.code, .deviceNotSupported)
+        XCTAssertEqual(refusal?.reason, "device_compromised")
+    }
+
+    func testABusyOrRateLimitedWolvyIsTriedAgainSoon() async {
+        for (status, code) in [(429, "rate_limited"), (503, "not_available"), (500, "server_error")] {
+            let wolvy = FakeWolvy(), store = MemoryStore()
+            wolvy.answers = [FakeWolvy.setUp, (status, ["status": "error", "code": code])]
+            let a = wolvy.attestor(FakeAttest(), store)
+            let first = await a.keyFor(33)
+            XCTAssertNil(first, code)
+            wolvy.now += 31
+            wolvy.answers = [FakeWolvy.setUp, FakeWolvy.key]
+            let second = await a.keyFor(33)
+            XCTAssertEqual(second?.keyId, FakeWolvy.keyId, code)
+        }
+        // A refusal still waits the long time.
+        let wolvy = FakeWolvy()
+        wolvy.answers = [FakeWolvy.setUp, (403, ["status": "error", "code": "app_not_genuine"])]
+        let a = wolvy.attestor(FakeAttest(), MemoryStore())
+        _ = await a.keyFor(33)
+        wolvy.now += 31
+        let later = await a.keyFor(33)
+        XCTAssertNil(later)
+        XCTAssertEqual(wolvy.calls.count, 2)
     }
 
     func testAppleUnavailableKeepsTheKeyForTheNextTry() async {

@@ -98,6 +98,16 @@ enum OfflineRules {
         "\(downloadId)|\(deleted ? "1" : "0")|" + plays.map { "\($0.id),\($0.startedAt),\($0.seconds),\($0.position)" }.joined(separator: ";")
     }
 
+    /// `plays` with their start moved by `offset` (Wolvy's clock minus the phone's): a phone whose
+    /// clock is wrong records plays by it, and Wolvy skips a play whose start is far from its own time.
+    static func onServerClock(_ plays: [OfflinePlay], offset: Int64) -> [OfflinePlay] {
+        plays.map { p in
+            let (moved, overflow) = p.startedAt.addingReportingOverflow(offset)
+            return OfflinePlay(id: p.id, startedAt: overflow ? p.startedAt : max(0, moved), seconds: p.seconds,
+                               position: p.position, open: p.open)
+        }
+    }
+
     /// HMAC-SHA256, hex, with the download's report key used as text, as the server does.
     static func signature(reportKey: String, message: String) -> String {
         AppSigning.hmacHex(key: reportKey, message: message)
@@ -106,6 +116,8 @@ enum OfflineRules {
     /// At most this many plays per download and downloads per report (the server's limits).
     static let syncMaxPlays = 200
     static let syncMaxDownloads = 50
+    /// A report's body stays under this many bytes (the server takes up to 256 KiB).
+    static let syncMaxBytes = 240_000
 
     /// Whether an error says a stored FairPlay key has ended (`CoreMediaErrorDomain -42800`, as
     /// seen on an iPhone), anywhere in its chain.
@@ -168,14 +180,16 @@ enum TokenClaims {
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
-    /// Whether a viewer token allows downloads (claim `dl`: true, or a number of days). A renewal
-    /// with a token without it would revoke the download, so the SDK never sends one.
+    /// Whether a viewer token allows downloads, by Wolvy's rule for the claim `dl`: `true`, or a
+    /// whole number of days from 1 to 30. Anything else is no right to download, and a renewal
+    /// with such a token would revoke the download, so the SDK never sends one.
     static func allowsDownload(_ viewerToken: String) -> Bool {
         guard let dl = payload(viewerToken)?["dl"] else { return false }
         if let n = dl as? NSNumber {
             // JSON true arrives as an NSNumber too: tell a boolean from a number of days.
             if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue }
-            return n.doubleValue >= 1
+            let days = n.doubleValue
+            return days.rounded(.towardZero) == days && (1 ... 30).contains(days)
         }
         return false
     }

@@ -6,7 +6,7 @@ import Foundation
 /// The player keeps listeners weakly, like a delegate: keep a reference to yours.
 @MainActor
 public protocol WolvyPlayerListener: AnyObject {
-    /// The video is loaded and accepts every command. Sent once per ``WolvyPlayer/load(_:autoplay:)``.
+    /// The video is loaded and accepts every command. Sent once per ``WolvyPlayer/load(_:autoplay:preferDownload:)``.
     func onReady(_ state: WolvyState)
     func onPlay(_ currentTime: Double)
     func onPause(_ currentTime: Double)
