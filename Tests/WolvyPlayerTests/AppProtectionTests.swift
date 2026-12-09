@@ -311,6 +311,29 @@ final class AppAttestorTests: XCTestCase {
         XCTAssertNil(store.keyId) // a refused key is not kept
     }
 
+    func testABusyOrRateLimitedWolvyIsTriedAgainSoon() async {
+        for (status, code) in [(429, "rate_limited"), (503, "not_available"), (500, "server_error")] {
+            let wolvy = FakeWolvy(), store = MemoryStore()
+            wolvy.answers = [FakeWolvy.setUp, (status, ["status": "error", "code": code])]
+            let a = wolvy.attestor(FakeAttest(), store)
+            let first = await a.keyFor(33)
+            XCTAssertNil(first, code)
+            wolvy.now += 31
+            wolvy.answers = [FakeWolvy.setUp, FakeWolvy.key]
+            let second = await a.keyFor(33)
+            XCTAssertEqual(second?.keyId, FakeWolvy.keyId, code)
+        }
+        // A refusal still waits the long time.
+        let wolvy = FakeWolvy()
+        wolvy.answers = [FakeWolvy.setUp, (403, ["status": "error", "code": "app_not_genuine"])]
+        let a = wolvy.attestor(FakeAttest(), MemoryStore())
+        _ = await a.keyFor(33)
+        wolvy.now += 31
+        let later = await a.keyFor(33)
+        XCTAssertNil(later)
+        XCTAssertEqual(wolvy.calls.count, 2)
+    }
+
     func testAppleUnavailableKeepsTheKeyForTheNextTry() async {
         let wolvy = FakeWolvy(), service = FakeAttest(), store = MemoryStore()
         service.attestError = DCError(.serverUnavailable)

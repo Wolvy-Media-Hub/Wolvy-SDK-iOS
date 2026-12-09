@@ -301,7 +301,14 @@ actor AppAttestor {
         if ["device_compromised", "app_not_genuine", "attestation_failed"].contains(code) {
             lastRefusal = WolvyError(.playbackError, AppSigning.string(json["message"]) ?? "This app couldn't verify itself.", reason: code)
         }
-        throw Unproven(reason: "app_attest: \(code)", againAfter: code == "attestation_failed" ? Self.againNetwork : Self.againRefused)
+        throw Unproven(reason: "app_attest: \(code)", againAfter: Self.wait(afterAttestStatus: status, code: code))
+    }
+
+    /// How long to play unproven after `app_attest` refused: a short wait for what may pass soon
+    /// (Wolvy busy or rate-limited: 429 or 5xx, as for the challenge; a proof that failed), the
+    /// long one for a refusal.
+    static func wait(afterAttestStatus status: Int, code: String) -> Int64 {
+        status == 429 || status >= 500 || code == "attestation_failed" ? againNetwork : againRefused
     }
 
     /// `4.{10 digits}.{this device_key}.{32 lowercase hex}`.
