@@ -719,7 +719,7 @@ public final class WolvyDownloads: NSObject {
     }
 
     /// Sends ended plays and deletions to Wolvy, signed per download with its report key. A play
-    /// is stored once even if sent twice; a deletion frees the viewer's device slot. Every active
+    /// is stored once even if sent twice; a deletion frees the viewer's device. Every active
     /// download is in it, with or without plays: the answer gives each one's state, so a
     /// revocation reaches the phone the next time it is online, not only at the next renewal.
     func report() async {
